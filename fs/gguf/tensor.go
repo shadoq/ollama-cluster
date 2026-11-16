@@ -226,6 +226,12 @@ func (tt TensorType) typeSize() int64 {
 		return 2 + tt.blockSize()/8
 	case TensorTypeQ2_0:
 		return 2 + tt.blockSize()/4
+	case tensorTypeTQ1_0:
+		// ternary (BitNet b1.58): 5 trits per byte in 48 bytes plus 4 bytes of 4 trits, then an f16 scale
+		return 2 + 52
+	case tensorTypeTQ2_0:
+		// ternary (BitNet b1.58): 2 bits per value, then an f16 scale
+		return 2 + tt.blockSize()/4
 	default:
 		return 0
 	}

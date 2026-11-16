@@ -25,6 +25,23 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   small tensor repacking primitives.
 - `001-llama-cpp-hooks.patch` - small additive call-site edits in llama.cpp files.
   It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/clip.cpp`.
+- `002-cuda-tq2_0.patch` - CUDA kernels for TQ2_0 (ternary BitNet weights) in
+  `ggml/src/ggml-cuda`, which upstream llama.cpp does not have yet: dequantize,
+  MMVQ for generation and MMQ for prompt batches (TQ2_0 is unpacked into the
+  q8_0 tile layout, tile configs follow IQ2_XXS). Without it ternary matrix
+  products fall back to the CPU. Drop it once upstream merges TQ2_0 CUDA
+  support. It targets llama.cpp b11901. Upstream drift so far was confined to
+  the MMQ code: b11351 -> b11669 added the `prec_src1` and `GGML_PREC_Q8`
+  template arguments in the `mmq.cu` and `mmq.cuh` type switches, and
+  b11669 -> b11901 added the `x_gate` argument to the tile loaders in
+  `mmq-load-tiles.cuh` and the `has_fusion` flag to `write_back_mma`. After a
+  version bump, check it with `git apply --check`.
+- `003-qwen35-subnorm.patch` - optional SubLN norms (`attn_sub_norm` before
+  the attention output projection, `ffn_sub_norm` before the FFN down
+  projection) in the `qwen35` graph, for ternary BitNet conversions of dense
+  Qwen3.5 exported by ternary-lab. Both tensors are optional, so regular
+  Qwen3.5 GGUFs load and compute unchanged. Applies on b11351, b11669 and
+  b11901.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
