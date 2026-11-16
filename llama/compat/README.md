@@ -24,13 +24,15 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   KV edits, tensor renames, skip-prefix tracking, tensor load operations, and
   small tensor repacking primitives.
 - `001-llama-cpp-hooks.patch` - small additive call-site edits in llama.cpp files.
-  It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/clip.cpp`.
+  It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/mtmd-model.cpp`
+  (the file upstream refactored and renamed from `tools/mtmd/clip.cpp`, first
+  seen at b12257, upstream #31865).
 - `002-cuda-tq2_0.patch` - CUDA kernels for TQ2_0 (ternary BitNet weights) in
   `ggml/src/ggml-cuda`, which upstream llama.cpp does not have yet: dequantize,
   MMVQ for generation and MMQ for prompt batches (TQ2_0 is unpacked into the
   q8_0 tile layout, tile configs follow IQ2_XXS). Without it ternary matrix
   products fall back to the CPU. Drop it once upstream merges TQ2_0 CUDA
-  support. It targets llama.cpp b11901. Upstream drift so far was confined to
+  support. It targets llama.cpp b11901 and applies unchanged on b12257. Upstream drift so far was confined to
   the MMQ code: b11351 -> b11669 added the `prec_src1` and `GGML_PREC_Q8`
   template arguments in the `mmq.cu` and `mmq.cuh` type switches, and
   b11669 -> b11901 added the `x_gate` argument to the tile loaders in
@@ -40,8 +42,8 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   the attention output projection, `ffn_sub_norm` before the FFN down
   projection) in the `qwen35` graph, for ternary BitNet conversions of dense
   Qwen3.5 exported by ternary-lab. Both tensors are optional, so regular
-  Qwen3.5 GGUFs load and compute unchanged. Applies on b11351, b11669 and
-  b11901.
+  Qwen3.5 GGUFs load and compute unchanged. Applies on b11351, b11669,
+  b11901 and b12257.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
@@ -72,9 +74,9 @@ The layer runs at a small set of loader hook points:
    evicted when the next tensor's first range arrives) and serves each
    requested (offset, size) range from it, so quantize memory stays at one
    op tensor, matching the whole-tensor `load_data_for` read it replaced.
-4. `mtmd/clip` constructor: `translate_clip_metadata` rewrites a clip-facing
+4. `mtmd/mtmd-model` loader constructor: `translate_clip_metadata` rewrites a clip-facing
    view of monolithic GGUFs into the mmproj form expected by llama.cpp.
-5. `mtmd/clip` tensor load loop: `maybe_load_tensor` applies clip-side load
+5. `mtmd/mtmd-model` tensor load loop: `maybe_load_tensor` applies clip-side load
    operations, such as F16 to F32 promotion, QKV merge, tensor repack, tensor
    split, or zero-fill.
 
@@ -137,7 +139,7 @@ fresh checkout and run:
 cd /path/to/llama.cpp
 git diff -- \
     src/llama-model-loader.cpp \
-    tools/mtmd/clip.cpp \
+    tools/mtmd/mtmd-model.cpp \
     > /path/to/ollama/llama/compat/001-llama-cpp-hooks.patch
 ```
 

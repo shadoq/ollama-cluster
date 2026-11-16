@@ -7,11 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
-	"regexp"
 	"slices"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
@@ -20,21 +16,12 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/model/lfm3/lfm3speech"
+	"github.com/ollama/ollama/model/renderers"
 )
 
 // speechCodecPrefix names the codec tensors create imports from the
 // checkpoint's codec subfolder.
 const speechCodecPrefix = "codec."
-
-const (
-	// maxSpeechChunkTokens bounds one generation; longer input is read in
-	// sentence groups of about 20 seconds each.
-	maxSpeechChunkTokens = 80
-	// A chunk may speak for 0.8 s per text token plus 2 s before the frame
-	// budget cuts it off; speech runs at about 0.3 s per token.
-	speechFramesPerToken = 10
-	speechLeadFrames     = 25
-)
 
 var (
 	_ model.SpeechModel = (*SpeechModel)(nil)
@@ -127,96 +114,159 @@ func (m *SpeechModel) LoadWeights(tensors map[string]*mlx.Array) error {
 	return nil
 }
 
-func (m *SpeechModel) Speak(ctx context.Context, req llm.SpeechRequest, emit func([]float32) error) error {
-	if m.Speech == nil {
-		return api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "this model was created without its speech codec; recreate it to use speech"}
+func (m *SpeechModel) NewSpeech(ctx context.Context, req llm.SpeechRequest) (model.SpeechState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	voice, err := parseSpeechVoice(req.Voice)
+	if m.Speech == nil {
+		return nil, api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "this model was created without its speech codec; recreate it to use speech"}
+	}
+	voice, err := renderers.ParseLFM3Voice(req.Voice)
 	if err != nil {
-		return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
+		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
 	}
 	count := func(s string) int { return len(m.tok.Encode(s, false)) }
-	chunks := speechChunks(req.Input, maxSpeechChunkTokens, count)
+	chunks := renderers.LFM3SpeechChunks(req.Input, renderers.LFM3SpeechChunkTokens, count)
 	if len(chunks) == 0 {
-		return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "input has no text to speak"}
+		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "input has no text to speak"}
 	}
-	rng := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
-	stream := m.Speech.Codec.NewStream()
-	defer stream.Close()
-	// One codec stream carries every chunk so the audio has no seams.
-	for _, text := range chunks {
-		if err := m.speakChunk(ctx, voice, text, count(text), rng, stream, emit); err != nil {
-			return err
-		}
-	}
-	return emit(stream.Flush())
+	return &speechState{
+		voice: voice, chunks: chunks,
+		rng: rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), stream: m.Speech.Codec.NewStream(),
+	}, nil
 }
 
-// speakChunk generates one utterance with fresh backbone state.
-func (m *SpeechModel) speakChunk(ctx context.Context, voice speechVoice, text string, textTokens int, rng *rand.Rand, stream *lfm3speech.Stream, emit func([]float32) error) error {
-	sampler, err := lfm3speech.NewFrameSampler(m.setup.cfg, lfm3speech.DefaultSampleOptions(m.setup.omni), rng)
+type speechState struct {
+	voice                                   renderers.LFM3Voice
+	chunks                                  []string
+	rng                                     *rand.Rand
+	stream                                  *lfm3speech.Stream
+	sampler                                 *lfm3speech.FrameSampler
+	caches                                  []cache.Cache
+	held                                    *mlx.Scope
+	hidden                                  *mlx.Array
+	position, generated, budget, textTokens int
+}
+
+func (s *speechState) startChunk(m *SpeechModel) error {
+	text := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	var err error
+	s.sampler, err = lfm3speech.NewFrameSampler(m.setup.cfg, lfm3speech.DefaultSampleOptions(m.setup.omni), s.rng)
 	if err != nil {
 		return err
 	}
-	prompt := m.tok.Encode(speechPrompt(m.setup.omni, voice, text), false)
-	budget := speechLeadFrames + speechFramesPerToken*textTokens
-
-	caches := m.NewCaches()
-	defer func() {
-		for _, c := range caches {
-			c.Free()
-		}
-	}()
-	held := mlx.NewScope()
-	defer held.Close()
-
-	hidden, err := m.forwardSpeech(caches, 0, func() (*mlx.Array, *mlx.Array, error) {
+	prompt := m.tok.Encode(speechPrompt(m.setup.omni, s.voice, text), false)
+	s.textTokens = len(m.tok.Encode(text, false))
+	s.budget, s.generated = renderers.LFM3SpeechFrameBudget(s.textTokens), 0
+	s.caches, s.held = m.NewCaches(), mlx.NewScope()
+	s.hidden, err = m.forwardSpeech(s.caches, 0, func() (*mlx.Array, *mlx.Array, error) {
 		ids := mlx.FromValues(prompt, 1, len(prompt))
 		return ids, m.EmbedTokens.Forward(ids), nil
 	})
 	if err != nil {
 		return err
 	}
-	held.Attach(hidden)
-	pos := len(prompt)
-	for n := range budget {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		frame, eos := m.Speech.Depth.DecodeFrame(hidden, sampler)
-		if eos {
-			return nil
-		}
-		// Queue the next backbone step before decoding audio so the GPU
-		// is not idle while the host prepares the codec input.
-		if n+1 < budget {
-			next, err := m.forwardSpeech(caches, pos, func() (*mlx.Array, *mlx.Array, error) {
-				embedded, err := m.Speech.Codes.Forward(frame)
-				if err != nil {
-					return nil, nil, err
-				}
-				return mlx.Zeros(mlx.DTypeInt32, 1, 1), mlx.ExpandDims(embedded, 0), nil
-			})
-			if err != nil {
-				return err
+	s.held.Attach(s.hidden)
+	s.position = len(prompt)
+	return nil
+}
+
+// DecodeSpeech batches the depth decoder and feedback backbone forwards.
+// Audio codecs keep their independent streaming histories and flush points.
+func (m *SpeechModel) DecodeSpeech(states []model.SpeechState) ([]model.SpeechOutput, error) {
+	output := make([]model.SpeechOutput, len(states))
+	var active []int
+	var hidden []*mlx.Array
+	var samplers []*lfm3speech.FrameSampler
+	for i, state := range states {
+		s := state.(*speechState)
+		if s.held == nil && len(s.chunks) > 0 {
+			if err := s.startChunk(m); err != nil {
+				output[i].Err = err
+				continue
 			}
-			held.Discard(hidden)
-			hidden = next
-			held.Attach(hidden)
-			pos++
 		}
-		samples, err := stream.Push(frame)
-		if err != nil {
-			return err
+		if s.held == nil {
+			output[i] = model.SpeechOutput{Samples: s.stream.Flush(), Done: true}
+			continue
 		}
-		if len(samples) > 0 {
-			if err := emit(samples); err != nil {
-				return err
-			}
+		active, hidden, samplers = append(active, i), append(hidden, s.hidden), append(samplers, s.sampler)
+	}
+	if len(active) == 0 {
+		return output, nil
+	}
+	frames, eos := m.Speech.Depth.DecodeFrames(mlx.Concatenate(hidden, 0), samplers)
+	var feedback []int
+	var codes [][]int32
+	var owners [][]cache.Cache
+	b := &batch.Batch{}
+	for row, id := range active {
+		s := states[id].(*speechState)
+		if !eos[row] && s.generated+1 < s.budget {
+			feedback, codes, owners = append(feedback, id), append(codes, frames[row]), append(owners, s.caches)
+			b.SeqOffsets, b.SeqQueryLens = append(b.SeqOffsets, int32(s.position)), append(b.SeqQueryLens, 1)
 		}
 	}
-	slog.Warn("LFM3 speech hit its frame budget before ending", "frames", budget, "text_tokens", textTokens)
-	return nil
+	// Keep the shared next backbone in flight while codecs consume this frame.
+	if len(feedback) > 0 {
+		layers, err := cache.Batch(owners)
+		if err != nil {
+			return nil, err
+		}
+		embedded, err := m.Speech.Codes.Forward(codes...)
+		if err != nil {
+			return nil, err
+		}
+		b.InputIDs = mlx.Zeros(mlx.DTypeInt32, len(feedback), 1)
+		next := mlx.ScopedArrays(func() []*mlx.Array {
+			h, _ := m.forwardHidden(embedded.ExpandDims(1), b, layers)
+			return []*mlx.Array{h}
+		})[0]
+		var eval []*mlx.Array
+		for row, id := range feedback {
+			s := states[id].(*speechState)
+			s.held.Discard(s.hidden)
+			s.hidden = next.Slice(mlx.Slice(row, row+1), mlx.Slice(), mlx.Slice())
+			s.held.Attach(s.hidden)
+			s.position++
+			eval = append(eval, s.hidden)
+			for _, c := range s.caches {
+				eval = append(eval, c.State()...)
+			}
+		}
+		mlx.AsyncEval(eval...)
+	}
+	for row, id := range active {
+		s := states[id].(*speechState)
+		if eos[row] {
+			s.closeChunk()
+			continue
+		}
+		output[id].Samples, output[id].Err = s.stream.Push(frames[row])
+		s.generated++
+		if s.generated == s.budget {
+			slog.Warn("LFM3 speech hit its frame budget before ending", "frames", s.budget, "text_tokens", s.textTokens)
+			s.closeChunk()
+		}
+	}
+	return output, nil
+}
+
+func (s *speechState) closeChunk() {
+	for _, c := range s.caches {
+		c.Free()
+	}
+	s.caches = nil
+	if s.held != nil {
+		s.held.Close()
+		s.held, s.hidden = nil, nil
+	}
+}
+
+func (s *speechState) Close() {
+	s.closeChunk()
+	s.stream.Close()
 }
 
 // forwardSpeech runs one backbone forward at pos and returns the final-norm
@@ -234,7 +284,7 @@ func (m *SpeechModel) forwardSpeech(caches []cache.Cache, pos int, input func() 
 			InputIDs:     ids,
 			SeqOffsets:   []int32{int32(pos)},
 			SeqQueryLens: []int32{L},
-		}, caches)
+		}, cache.Layers(caches))
 		return []*mlx.Array{mlx.SliceStartStop(h, []int32{0, L - 1, 0}, []int32{1, L, m.HiddenSize})}
 	})
 	if err != nil {
@@ -256,144 +306,12 @@ func (m *SpeechModel) forwardSpeech(caches []cache.Cache, pos int, input func() 
 // README: a TTS system prompt and an assistant turn prefilled with
 // <|audio_start|>. Omni's README system prompt with the default generation
 // prompt and the marker its audio generation mode appends.
-func speechPrompt(omni bool, v speechVoice, text string) string {
-	system := fmt.Sprintf("Perform TTS in %s using a %s voice.", v.language, v.gender)
+func speechPrompt(omni bool, v renderers.LFM3Voice, text string) string {
+	system := fmt.Sprintf("Perform TTS in %s using a %s voice.", v.Language, v.Gender)
 	assistant := "<|audio_start|>"
 	if omni {
-		system = fmt.Sprintf("Read this with a %s voice in %s.", v.gender, v.language)
+		system = fmt.Sprintf("Read this with a %s voice in %s.", v.Gender, v.Language)
 		assistant = "<think></think><|audio_start|>"
 	}
-	return "<|startoftext|><|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n" + escapeSpeechText(text) + "<|im_end|>\n<|im_start|>assistant\n" + assistant
+	return "<|startoftext|><|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n" + renderers.LFM3EscapeSpeechText(text) + "<|im_end|>\n<|im_start|>assistant\n" + assistant
 }
-
-var controlTokenPattern = regexp.MustCompile(`<\|[^<>]+\|>`)
-
-// escapeSpeechText swaps the brackets of control-token spellings for full-width
-// ones, so text to read aloud cannot end its turn or switch modes.
-func escapeSpeechText(text string) string {
-	return controlTokenPattern.ReplaceAllStringFunc(text, func(token string) string {
-		return "＜" + token[1:len(token)-1] + "＞"
-	})
-}
-
-type speechVoice struct{ gender, language string }
-
-// parseSpeechVoice reads "female" or "male", optionally followed by a
-// language ("male-french", "female-en-gb"), or a language alone. The default,
-// also named "default" as with other speech models, is a female American
-// English voice.
-func parseSpeechVoice(name string) (speechVoice, error) {
-	v := speechVoice{gender: "female", language: "American English"}
-	key := strings.ToLower(strings.Join(strings.FieldsFunc(name, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '_' || r == '-'
-	}), "-"))
-	if key == "" || key == "default" {
-		return v, nil
-	}
-	gender, rest, _ := strings.Cut(key, "-")
-	switch gender {
-	case "female", "male":
-		v.gender = gender
-	default:
-		rest = key
-	}
-	if rest != "" {
-		language, ok := lfm3speech.Languages[rest]
-		if !ok {
-			return v, fmt.Errorf("voice %q is not supported; use female or male, optionally followed by a language such as female-british-english or male-french (languages: %s)", name, strings.Join(speechLanguageNames(), ", "))
-		}
-		v.language = language
-	}
-	return v, nil
-}
-
-func speechLanguageNames() []string {
-	var names []string
-	for key := range lfm3speech.Languages {
-		if len(key) > 2 && !strings.HasPrefix(key, "en-") {
-			names = append(names, key)
-		}
-	}
-	slices.Sort(names)
-	return names
-}
-
-// speechChunks splits text into groups of whole sentences of at most limit
-// tokens; sentences over the limit split between words, and words between
-// characters.
-func speechChunks(text string, limit int, count func(string) int) []string {
-	var units []string
-	for _, sentence := range speechSentences(text) {
-		if count(sentence) <= limit {
-			units = append(units, sentence)
-			continue
-		}
-		var words []string
-		for _, word := range strings.Fields(sentence) {
-			if count(word) <= limit {
-				words = append(words, word)
-				continue
-			}
-			var chars []string
-			for _, r := range word {
-				chars = append(chars, string(r))
-			}
-			words = append(words, packSpeech(chars, limit, count, "")...)
-		}
-		units = append(units, packSpeech(words, limit, count, " ")...)
-	}
-	return packSpeech(units, limit, count, " ")
-}
-
-// packSpeech joins consecutive units while the result fits the limit.
-func packSpeech(units []string, limit int, count func(string) int, sep string) []string {
-	var out []string
-	var cur string
-	for _, u := range units {
-		next := u
-		if cur != "" {
-			join := sep
-			if last, _ := utf8.DecodeLastRuneInString(cur); isFullWidthStop(last) {
-				join = ""
-			}
-			next = cur + join + u
-			if count(next) > limit {
-				out = append(out, cur)
-				next = u
-			}
-		}
-		cur = next
-	}
-	if cur != "" {
-		out = append(out, cur)
-	}
-	return out
-}
-
-// speechSentences splits text at line breaks and after sentence-ending
-// punctuation, collapsing other whitespace.
-func speechSentences(text string) []string {
-	var out []string
-	var cur []rune
-	flush := func() {
-		if s := strings.Join(strings.Fields(string(cur)), " "); s != "" {
-			out = append(out, s)
-		}
-		cur = cur[:0]
-	}
-	runes := []rune(text)
-	for i, r := range runes {
-		if r == '\n' || r == '\r' {
-			flush()
-			continue
-		}
-		cur = append(cur, r)
-		if isFullWidthStop(r) || (strings.ContainsRune(".!?…", r) && (i+1 == len(runes) || unicode.IsSpace(runes[i+1]))) {
-			flush()
-		}
-	}
-	flush()
-	return out
-}
-
-func isFullWidthStop(r rune) bool { return strings.ContainsRune("。！？", r) }
