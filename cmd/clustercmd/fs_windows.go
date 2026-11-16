@@ -18,6 +18,10 @@ func sameDisk(a, b string) bool {
 	return len(a) >= 2 && len(b) >= 2 && a[:2] == b[:2]
 }
 
+func canRemove(string) bool {
+	return true
+}
+
 func fileOwner(string) (int, int, bool) {
 	return 0, 0, false
 }

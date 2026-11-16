@@ -270,4 +270,19 @@ func unusedMoved(cfg *cluster.Config, ls []cluster.Link) ([]string, int64) {
 	return unused, size
 }
 
+// removeCommand is the command that deletes the files, with sudo only when the
+// current user cannot delete one of them. Who owns them depends on the setup
+// (Ollama in Docker may write as root, a network share may map every file to
+// the user), so the permission is checked rather than guessed.
+func removeCommand(paths []string) string {
+	rm := "rm "
+	for _, p := range paths {
+		if !canRemove(p) {
+			rm = "sudo rm "
+			break
+		}
+	}
+	return rm + strings.Join(paths, " ")
+}
+
 var sha256Blob = regexp.MustCompile(`^sha256-[0-9a-f]{64}$`)
