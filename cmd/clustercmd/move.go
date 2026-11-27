@@ -63,7 +63,7 @@ func movePlan(cfg *cluster.Config, all []cluster.ModelFiles, names []string, dst
 			return nil, nil, fmt.Errorf("model %s not found (ollama cluster ls)", name)
 		}
 		for _, b := range mf.Blobs {
-			if b.Size < cluster.MinMoveSize && b.OK {
+			if b.Size < cluster.MinMoveSize && b.OK || cluster.NotStored(b) {
 				continue
 			}
 			place, repo := placeOf(cfg, b.Target)

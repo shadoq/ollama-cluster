@@ -17,6 +17,7 @@ func TestMovePlan(t *testing.T) {
 			{Digest: "sha256:aa", Size: big, OK: true},
 			{Digest: "sha256:tt", Size: 100, OK: true}, // template: stays
 			{Digest: "sha256:bb", Size: big, OK: true, Target: cluster.MovedPath(loc, "sha256:bb")},
+			{Digest: "sha256:mm"}, // manifest or unpulled variant: no file
 		}},
 		{Model: "qwen3.5:9b-q8", Blobs: []cluster.BlobFile{
 			{Digest: "sha256:aa", Size: big, OK: true},

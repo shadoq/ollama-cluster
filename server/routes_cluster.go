@@ -291,7 +291,7 @@ func (s *Server) ClusterMoveHandler(c *gin.Context) {
 		}
 		for _, d := range digests {
 			b := blobFile(d)
-			if b.Size < cluster.MinMoveSize && b.OK {
+			if b.Size < cluster.MinMoveSize && b.OK || cluster.NotStored(b) {
 				continue
 			}
 			send(cluster.MoveProgress{Status: "moving", Digest: d, Total: b.Size})

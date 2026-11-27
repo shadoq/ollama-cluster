@@ -115,3 +115,12 @@ type BlobFile struct {
 	Target string `json:"target,omitempty"`
 	OK     bool   `json:"ok"`
 }
+
+// NotStored reports whether a referenced blob has no file and no link in the
+// store, so there is nothing to move. The references of a model include its
+// own manifest digest, which has no blob when the manifest is kept in the
+// older manifests/ tree, and the child manifests of every variant of a
+// manifest list, of which only the pulled one is on disk.
+func NotStored(b BlobFile) bool {
+	return !b.OK && b.Target == ""
+}
