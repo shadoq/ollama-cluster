@@ -331,10 +331,17 @@ func (s *Server) ClusterModelsHandler(c *gin.Context) {
 			continue
 		}
 		isManifest, _ := manifest.ManifestBlobDigestsForName(name)
+		want := map[string]int64{}
+		for _, l := range append(slices.Clone(mf.Layers), mf.Config) {
+			if l.Digest != "" {
+				want[manifest.NormalizeDigest(l.Digest)] = l.Size
+			}
+		}
 		m := cluster.ModelFiles{Model: name.DisplayShortest(), Blobs: []cluster.BlobFile{}}
 		for _, d := range digests {
 			b := blobFile(d)
 			b.Manifest = isManifest[d]
+			b.Want = want[manifest.NormalizeDigest(d)]
 			m.Blobs = append(m.Blobs, b)
 		}
 		resp.Models = append(resp.Models, m)

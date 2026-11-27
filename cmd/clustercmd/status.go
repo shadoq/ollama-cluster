@@ -197,7 +197,7 @@ func runDoctor(cmd *cobra.Command, fix, explain bool) error {
 		}
 	}
 	if haveFiles {
-		doctorFiles(r, m, files)
+		doctorFiles(r, m, files, store)
 	}
 
 	if len(st.Config.Workers) == 0 {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -298,16 +299,23 @@ func hasOption(opts, o string) bool {
 
 // doctorFiles checks that every file a model references is there and finds
 // files in the store that no model uses.
-func doctorFiles(r *report, m *mainOllama, files cluster.ModelsResponse) {
+func doctorFiles(r *report, m *mainOllama, files cluster.ModelsResponse, store string) {
 	if !files.Checked {
 		r.info("Model files", "not checked (the running Ollama is older than this client: ollama cluster upgrade)")
 		return
 	}
-	var damaged []string
+	var damaged, names, bad []string
 	benign := 0
 	for _, mf := range files.Models {
 		var missing []string
 		for _, b := range mf.Blobs {
+			if cluster.WrongSize(b) {
+				missing = append(missing, fmt.Sprintf("%s has %s of %s", shortDigest(b.Digest), humanBytes(uint64(b.Size)), humanBytes(uint64(b.Want))))
+				if p := filepath.Join(store, "blobs", strings.Replace(b.Digest, ":", "-", 1)); store != "" && !slices.Contains(bad, p) {
+					bad = append(bad, p)
+				}
+				continue
+			}
 			if !cluster.NotStored(b) {
 				continue
 			}
@@ -315,17 +323,24 @@ func doctorFiles(r *report, m *mainOllama, files cluster.ModelsResponse) {
 				benign++
 				continue
 			}
-			missing = append(missing, shortDigest(b.Digest))
+			missing = append(missing, shortDigest(b.Digest)+" missing")
 		}
 		if len(missing) > 0 {
 			damaged = append(damaged, fmt.Sprintf("%s (%s)", mf.Model, strings.Join(missing, ", ")))
+			names = append(names, mf.Model)
 		}
 	}
 	switch {
 	case len(damaged) > 0:
-		r.problem("Model files", fmt.Sprintf("%d model(s) miss files", len(damaged)),
-			"These models reference files that are not in the store, so they do not load: "+strings.Join(damaged, "; "),
-			"ollama pull <model> (downloads the missing files again)")
+		// a pull keeps a blob that exists whatever its size, so the bad
+		// files go first
+		fix := "ollama pull " + strings.Join(names, " ")
+		if len(bad) > 0 {
+			fix = removeCommand(bad) + " && " + fix
+		}
+		r.problem("Model files", fmt.Sprintf("%d model(s) damaged", len(damaged)),
+			"Files of these models are missing or smaller than the manifest says (an interrupted download or a full disk); they do not load and 'ollama ls' does not show them: "+strings.Join(damaged, "; "),
+			fix+"  (or remove them: ollama rm "+strings.Join(names, " ")+")")
 	case len(files.Models) > 0:
 		r.ok("Model files", fmt.Sprintf("%d models, all files present", len(files.Models)))
 	}

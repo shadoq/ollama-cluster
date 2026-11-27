@@ -119,13 +119,23 @@ type ModelFiles struct {
 // BlobFile is one blob of a model. Target is set when the blob is a link to
 // a file in a repository copy; OK is false when that file is not reachable.
 // Manifest marks the blob of a manifest (the model's own or a variant's of a
-// manifest list), which may be missing without harm.
+// manifest list), which may be missing without harm. Want is the size the
+// manifest gives for a layer or config, 0 when it gives none.
 type BlobFile struct {
 	Digest   string `json:"digest"`
 	Size     int64  `json:"size"`
+	Want     int64  `json:"want,omitempty"`
 	Target   string `json:"target,omitempty"`
 	OK       bool   `json:"ok"`
 	Manifest bool   `json:"manifest,omitempty"`
+}
+
+// WrongSize reports whether a blob is there but smaller than the manifest
+// says: an interrupted download or a disk that ran full. A larger file is
+// left alone: the registry serves some configs that differ from the size in
+// their manifest, and Ollama loads them.
+func WrongSize(b BlobFile) bool {
+	return b.OK && b.Want > 0 && b.Size < b.Want
 }
 
 // NotStored reports whether a referenced blob has no file and no link in the
