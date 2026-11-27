@@ -212,7 +212,7 @@ func runDoctor(cmd *cobra.Command, fix, explain bool) error {
 		}
 	}
 
-	doctorLocalGPU(ctx, r)
+	doctorLocalGPU(ctx, r, m)
 
 	if m.container != nil {
 		logs := containerLogs(ctx, m.container.name(), "24h")

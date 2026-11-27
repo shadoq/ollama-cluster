@@ -378,7 +378,7 @@ func doctorFiles(r *report, m *mainOllama, files cluster.ModelsResponse, store s
 
 // doctorLocalGPU reports other processes on the GPU of this machine, which
 // leave less memory for Ollama.
-func doctorLocalGPU(ctx context.Context, r *report) {
+func doctorLocalGPU(ctx context.Context, r *report, m *mainOllama) {
 	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader").Output()
 	if err != nil {
 		return
@@ -389,8 +389,17 @@ func doctorLocalGPU(ctx context.Context, r *report) {
 		if len(f) < 3 {
 			continue
 		}
-		name := strings.TrimSpace(f[1])
-		if ollamaProcess(name) {
+		pid, name := strings.TrimSpace(f[0]), strings.TrimSpace(f[1])
+		// a process that is starting or exiting, or one in another PID
+		// namespace, shows as "[No data]" or "[Not Found]"
+		if strings.HasPrefix(name, "[") {
+			cmd := procName(pid)
+			if cmd == "" {
+				continue // exited since nvidia-smi listed it
+			}
+			name = cmd
+		}
+		if ollamaProcess(name) || (m.container != nil && inContainer(pid, m.container.ID)) {
 			continue
 		}
 		mem := strings.TrimSpace(f[2])
@@ -406,6 +415,26 @@ func doctorLocalGPU(ctx context.Context, r *report) {
 		return
 	}
 	r.warn("GPU here", strings.Join(others, "; "), "Other processes use the GPU of this machine: Ollama has less memory, models are split or loaded on the worker sooner, and benchmarks are slower.", "")
+}
+
+// procName returns the program of a process from /proc, "" when unknown.
+func procName(pid string) string {
+	b, err := os.ReadFile(filepath.Join("/proc", pid, "cmdline"))
+	if err != nil {
+		return ""
+	}
+	name, _, _ := strings.Cut(string(b), "\x00")
+	return name
+}
+
+// inContainer reports whether a process runs in the Docker container with
+// the given ID (its cgroup names the container).
+func inContainer(pid, id string) bool {
+	if id == "" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join("/proc", pid, "cgroup"))
+	return err == nil && strings.Contains(string(b), id)
 }
 
 func ollamaProcess(name string) bool {

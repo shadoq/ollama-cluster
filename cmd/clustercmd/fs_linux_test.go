@@ -5,6 +5,7 @@ package clustercmd
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -69,5 +70,18 @@ func TestReadSpeed(t *testing.T) {
 	}
 	if got := largestFile(dir, 100); got != p {
 		t.Fatalf("largestFile = %q, want %q", got, p)
+	}
+}
+
+func TestProcName(t *testing.T) {
+	pid := strconv.Itoa(os.Getpid())
+	if procName(pid) == "" {
+		t.Fatal("the test process must have a name")
+	}
+	if procName("999999999") != "" {
+		t.Fatal("a missing process has no name")
+	}
+	if inContainer(pid, "no-such-container-id") || inContainer(pid, "") {
+		t.Fatal("inContainer")
 	}
 }

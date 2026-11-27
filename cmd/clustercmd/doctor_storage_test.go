@@ -71,7 +71,7 @@ func TestWrongSize(t *testing.T) {
 		{cluster.BlobFile{Size: 487, Want: 487, OK: true}, false},
 		{cluster.BlobFile{Size: 487, OK: true}, false},            // the manifest gives no size
 		{cluster.BlobFile{Size: 542, Want: 539, OK: true}, false}, // a registry config larger than its manifest says
-		{cluster.BlobFile{Want: 487}, false},           // missing: reported by NotStored
+		{cluster.BlobFile{Want: 487}, false},                      // missing: reported by NotStored
 	} {
 		if got := cluster.WrongSize(tt.b); got != tt.want {
 			t.Errorf("%+v: WrongSize %v, want %v", tt.b, got, tt.want)
