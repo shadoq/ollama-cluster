@@ -330,11 +330,22 @@ func (s *Server) ClusterModelsHandler(c *gin.Context) {
 		if err != nil {
 			continue
 		}
+		isManifest, _ := manifest.ManifestBlobDigestsForName(name)
 		m := cluster.ModelFiles{Model: name.DisplayShortest(), Blobs: []cluster.BlobFile{}}
 		for _, d := range digests {
-			m.Blobs = append(m.Blobs, blobFile(d))
+			b := blobFile(d)
+			b.Manifest = isManifest[d]
+			m.Blobs = append(m.Blobs, b)
 		}
 		resp.Models = append(resp.Models, m)
+	}
+	resp.Checked = true
+	if unused, err := manifest.UnreferencedBlobs(); err == nil {
+		for _, d := range unused {
+			if b := blobFile(d); b.OK {
+				resp.Unused = append(resp.Unused, b)
+			}
+		}
 	}
 	sort.Slice(resp.Models, func(i, j int) bool { return resp.Models[i].Model < resp.Models[j].Model })
 	c.JSON(http.StatusOK, resp)

@@ -104,22 +104,23 @@ func locationNote(l cluster.Location) string {
 // --- doctor -----------------------------------------------------------------
 
 func doctorCmd() *cobra.Command {
-	var fix bool
+	var fix, explain bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check everything the cluster depends on and explain each problem",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDoctor(cmd, fix)
+			return runDoctor(cmd, fix, explain)
 		},
 	}
 	cmd.Flags().BoolVar(&fix, "fix", false, "repair what is safe to repair (model links)")
+	cmd.Flags().BoolVarP(&explain, "explain", "v", false, "also explain how each part works, measure disk speed and show where every model runs")
 	return cmd
 }
 
-func runDoctor(cmd *cobra.Command, fix bool) error {
+func runDoctor(cmd *cobra.Command, fix, explain bool) error {
 	ctx := cmd.Context()
-	r := &report{}
+	r := &report{verbose: explain}
 
 	m, err := detectMain(ctx, cmd)
 	if err != nil {
@@ -127,6 +128,7 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 		return errors.New("1 problem")
 	}
 	r.ok("Ollama", fmt.Sprintf("%s (%s)", m.version, m.where()))
+	r.how("The server that answers on " + m.api.base + ": it schedules models, runs llama.cpp for them and, with a worker, splits them over RPC.")
 
 	if m.status == nil {
 		if errors.Is(m.statusErr, errNoClusterAPI) {
@@ -138,20 +140,24 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 	}
 	st := m.status
 	r.ok("llama.cpp", st.LlamaCpp)
+	r.how("The llama.cpp build inside Ollama; the worker must run the same one, since the RPC protocol changes between builds.")
 
 	if c := m.container; c != nil {
 		doctorContainer(ctx, r, m)
 	}
 
-	for _, loc := range st.Config.Locations {
-		if _, ok := diskFree(loc.Path); !ok {
-			r.problem("Location", loc.Path, "The directory is not available (disk not mounted or node powered off). Models linked there load from the next location that has a copy.", "mount it, or: ollama cluster locations remove "+loc.Path)
-		} else if m.container != nil && !m.container.mounted(loc.Path) {
-			r.problem("Location", loc.Path, "Ollama in Docker does not see this directory at the same path.", "ollama cluster add (it recreates the container with the location mounted)")
-		} else {
-			r.ok("Location", loc.Path+locationNote(loc))
-		}
+	files, haveFiles := clusterFiles(ctx, m)
+	store := storeDir(m)
+	sd, haveStore := diskInfo{}, false
+	if store != "" {
+		sd, haveStore = diskOf(store)
 	}
+	if haveFiles {
+		doctorStore(r, m, files, store, sd, haveStore)
+	}
+	doctorLocations(r, m, sd)
+	root, _ := diskOf("/")
+	doctorMounts(r, m, root)
 
 	var links cluster.LinksResponse
 	if err := m.api.do(ctx, http.MethodGet, "/api/cluster/links", nil, &links); err == nil {
@@ -185,9 +191,13 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 		case len(links.Links) > 0:
 			r.ok("Model links", fmt.Sprintf("%d, all reachable", len(links.Links)))
 		}
+		r.how("A link is a blob in the store that points at a file in a location. When its disk is gone, --fix switches it to another location with the same file.")
 		if unused, size := unusedMoved(&st.Config, links.Links); len(unused) > 0 {
 			r.warn("Moved files", fmt.Sprintf("%d unused, %s", len(unused), humanBytes(uint64(size))), "No model uses these files moved by 'ollama cluster mv' anymore (the model was removed with 'ollama rm' or pulled again with new files).", removeCommand(unused))
 		}
+	}
+	if haveFiles {
+		doctorFiles(r, m, files)
 	}
 
 	if len(st.Config.Workers) == 0 {
@@ -201,6 +211,8 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 			r.info("Worker", w.Label()+" disabled in the configuration")
 		}
 	}
+
+	doctorLocalGPU(ctx, r)
 
 	if m.container != nil {
 		logs := containerLogs(ctx, m.container.name(), "24h")
@@ -218,13 +230,22 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 			r.explain("While the worker is unusable, models that need it load on this machine only. Details: "+fix, "")
 		default:
 			r.ok("Fallbacks", "none in the last 24 h")
+			r.how("A fallback is a model that should have used the worker but loaded here only, because the worker was not usable at that moment.")
 		}
+	}
+
+	if explain {
+		explainSpeed(m, store, sd)
+		explainModels(ctx, m, sd)
 	}
 
 	if r.problems > 0 {
 		return fmt.Errorf("%d problem(s)", r.problems)
 	}
 	fmt.Println("Everything checked.")
+	if !explain {
+		fmt.Println("More on how it works, disk speeds and where every model runs: ollama cluster doctor --explain")
+	}
 	return nil
 }
 
@@ -238,6 +259,7 @@ func doctorContainer(ctx context.Context, r *report, m *mainOllama) {
 	c := m.container
 	if imageHasCluster(ctx, c.Config.Image) {
 		r.ok("Image", c.Config.Image)
+		r.how("The Docker image Ollama runs from; 'ollama cluster upgrade --image' replaces it here and on the workers.")
 	} else {
 		r.problem("Image", c.Config.Image, "The image has no RPC module.", "ollama cluster upgrade --image <cluster image>")
 	}
@@ -246,12 +268,14 @@ func doctorContainer(ctx context.Context, r *report, m *mainOllama) {
 	}
 	if c.HostConfig.NetworkMode == "host" {
 		r.ok("Network", "host")
+		r.how("Host networking lets Ollama reach the worker over the direct cable and use RDMA.")
 	} else {
 		r.warn("Network", c.HostConfig.NetworkMode, "RDMA needs host networking; the worker is reached over TCP, which is slower.", "ollama cluster add <worker> (recreates the container)")
 	}
 	if _, err := os.Stat("/dev/infiniband"); err == nil {
 		if c.hasDevice("/dev/infiniband") {
 			r.ok("RDMA device", "/dev/infiniband in the container")
+			r.how("RDMA moves tensors between the machines without the CPU; without the device the link uses TCP.")
 		} else {
 			r.warn("RDMA device", "missing in the container", "Without it the link falls back to TCP.", "ollama cluster add <worker>")
 		}
@@ -263,6 +287,7 @@ func doctorContainer(ctx context.Context, r *report, m *mainOllama) {
 	}
 	if v, ok := c.env("OLLAMA_CONTEXT_LENGTH"); ok {
 		r.ok("Context limit", v)
+		r.how("OLLAMA_CONTEXT_LENGTH caps the context of every model, so large models do not reserve memory for their full trained context.")
 	} else {
 		r.warn("Context limit", "not set", "Large models take their full trained context and can fill both machines.", "ollama cluster add <worker> (sets OLLAMA_CONTEXT_LENGTH)")
 	}
@@ -275,11 +300,13 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 		r.problem(name, w.Label(), c.Problem, c.Fix)
 	} else {
 		r.ok(name, fmt.Sprintf("%s %s, Ollama %s, %s", w.Label(), w.Endpoint(), c.Status.Version, busyState(c)))
+		r.how("The worker runs llama.cpp RPC servers (one per slot) that hold the part of a split model that does not fit here; Ollama here sends it the work over the cable.")
 	}
 	if c.Status != nil {
 		switch {
 		case strings.HasPrefix(c.Status.Link, "RDMA"):
 			r.ok("Transport", c.Status.Link+", last connection")
+			r.how("RDMA is the fast path between the machines; it shows up after the first model has been split.")
 		case c.Status.Link != "":
 			r.warn("Transport", c.Status.Link+", last connection", "The worker offers RDMA, but the last connection stayed on TCP: model loading and generation are slower.", "check /dev/infiniband and memlock on both machines; docker logs of the worker show the RDMA lines")
 		case strings.Contains(strings.ToUpper(c.Status.Transport), "RDMA"):

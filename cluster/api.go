@@ -99,6 +99,15 @@ type RelinkResponse struct {
 // ModelsResponse is returned by GET /api/cluster/models.
 type ModelsResponse struct {
 	Models []ModelFiles `json:"models"`
+
+	// Unused are the files in the Ollama blob store that no model references
+	// (what a prune at the next start removes). Size is their size on disk.
+	Unused []BlobFile `json:"unused,omitempty"`
+
+	// Checked is set by servers that mark manifest blobs and list unused
+	// files; an older server sends neither, so missing blobs cannot be told
+	// apart.
+	Checked bool `json:"checked,omitempty"`
 }
 
 // ModelFiles lists the blobs of one Ollama model and where their data is.
@@ -109,11 +118,14 @@ type ModelFiles struct {
 
 // BlobFile is one blob of a model. Target is set when the blob is a link to
 // a file in a repository copy; OK is false when that file is not reachable.
+// Manifest marks the blob of a manifest (the model's own or a variant's of a
+// manifest list), which may be missing without harm.
 type BlobFile struct {
-	Digest string `json:"digest"`
-	Size   int64  `json:"size"`
-	Target string `json:"target,omitempty"`
-	OK     bool   `json:"ok"`
+	Digest   string `json:"digest"`
+	Size     int64  `json:"size"`
+	Target   string `json:"target,omitempty"`
+	OK       bool   `json:"ok"`
+	Manifest bool   `json:"manifest,omitempty"`
 }
 
 // NotStored reports whether a referenced blob has no file and no link in the

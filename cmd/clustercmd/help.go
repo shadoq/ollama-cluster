@@ -163,16 +163,28 @@ Changes nothing.`,
 sentence with the command that fixes it.
 
 Checks: Ollama answers and runs a cluster build; the container (image with
-RPC, host networking, /dev/infiniband, locked memory, context limit); every
-location is available and visible to Ollama; model links point at reachable
-files; the worker answers, runs the same build, its transport (RDMA or TCP)
-and restarts; other GPU processes and model servers on the worker; the
-firewall rule; how often a model loaded only here in the last 24 hours
-because the worker was not usable.
+RPC, host networking, /dev/infiniband, locked memory, context limit); the
+Ollama store and its disk (warns when it is over 90% full or under 50 GB
+free and names the models to move with 'ollama cluster mv'); every location
+is available, visible to Ollama and what disk it is on (NVMe, USB, NFS, SMB;
+an SMB share should be an archive); directories mounted into the container
+from removable or network disks; model links point at reachable files; every
+file a model references is there (a missing manifest of an unpulled variant
+is normal) and no file in the store is unused; the worker answers, runs the
+same build, its transport (RDMA or TCP) and restarts; other GPU processes
+here and on the worker and model servers on the worker; the firewall rule;
+how often a model loaded only here in the last 24 hours because the worker
+was not usable.
+
+--explain (-v) also explains how each checked part works, measures the read
+speed of the store and of every location (one large file per disk, past the
+page cache) and lists every model: where it runs by the policy or a rule,
+where its files are and where it is loaded now.
 
 --fix repairs what is safe to repair: it relinks every model to the best
 reachable copy. Nothing else is changed.`,
 		example: `  ollama cluster doctor
+  ollama cluster doctor --explain
   ollama cluster doctor --fix`,
 	},
 	"bench": {

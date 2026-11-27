@@ -259,6 +259,16 @@ func (a *apiClient) waitReady(ctx context.Context, timeout time.Duration) error 
 type report struct {
 	problems int
 	warnings int
+
+	// verbose prints how each checked part works (doctor --explain)
+	verbose bool
+}
+
+// how explains the part just checked; printed only with --explain.
+func (r *report) how(text string) {
+	if r.verbose {
+		fmt.Printf("%14s · %s\n", "", text)
+	}
 }
 
 func (r *report) ok(name, value string) {
