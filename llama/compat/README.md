@@ -44,6 +44,25 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   Qwen3.5 exported by ternary-lab. Both tensors are optional, so regular
   Qwen3.5 GGUFs load and compute unchanged. Applies on b11351, b11669,
   b11901 and b12257.
+- `004-hadamard-qwen4exp.patch` - Hadamard-folded weights (`prism.hadamard.*`)
+  for ternary models exported by ternary-lab in a rotated basis. It adds
+  `qwen4exp` to the architectures allowed to fold weights. Its matmuls go
+  through `build_lora_mm`, `build_moe_ffn` and `build_ffn` like `qwen35`, and
+  the hyper-connection, PLE, indexer and nextn projections are not foldable
+  kinds, so `is_foldable_weight` refuses them. It also adds the optional key
+  `prism.hadamard.weight_block_sizes`: an int32 array, one block per entry of
+  `weight_names`. Each block must be a power of two of at least 2, and at load
+  time it must divide the weight's `ne[0]`. This lets experts with narrow
+  inputs use a smaller block than the rest of the model. Without the key every
+  weight uses `prism.hadamard.block_size`, as before. Sign widths are checked
+  against the smallest block in use instead of `block_size`.
+  `llama_verify_hadamard_graph` still refuses a folded weight that reaches a
+  matmul without its transform. `prism.hadamard.gdn_v_grouped` works for
+  `qwen4exp` unchanged: its converter inherits the `qwen35` value-head reorder,
+  and the model reads `ssm_dt_rank`/`ssm_n_group` the same way. Applies on
+  b12257, b12734 and b12816. Drop the architecture case once upstream lists
+  `qwen4exp`, and the block-size key once upstream supports more than one
+  block size.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

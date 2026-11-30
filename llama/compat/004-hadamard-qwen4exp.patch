@@ -1,0 +1,86 @@
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 327e62571..b06c953b2 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -533,6 +533,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS,          "prism.hadamard.sign_widths"          },
+     { LLM_KV_PRISM_HADAMARD_SIGN_VALUES,          "prism.hadamard.sign_values"          },
+     { LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,         "prism.hadamard.weight_names"         },
++    { LLM_KV_PRISM_HADAMARD_WEIGHT_BLOCK_SIZES,   "prism.hadamard.weight_block_sizes"   },
+     { LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, "prism.hadamard.inverse_weight_names" },
+     { LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,        "prism.hadamard.gdn_v_grouped"        },
+ 
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 305aae22a..c529e5412 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -530,6 +530,7 @@ enum llm_kv {
+     LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS,
+     LLM_KV_PRISM_HADAMARD_SIGN_VALUES,
+     LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,
++    LLM_KV_PRISM_HADAMARD_WEIGHT_BLOCK_SIZES,
+     LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES,
+     LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index b83636631..39e35eac8 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2389,6 +2389,23 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+             throw std::runtime_error("prism.hadamard.weight_names is empty");
+         }
+ 
++        // optional block size per weight (same order as weight_names), for models whose matmul inputs have different
++        // widths; without it every weight uses block_size. load_tensors_hadamard checks that each block divides ne[0]
++        std::vector<int32_t> weight_block_sizes;
++        uint32_t min_block_size = block_size;
++        if (ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_BLOCK_SIZES, weight_block_sizes, false)) {
++            if (weight_block_sizes.size() != weight_names.size()) {
++                throw std::runtime_error(format("prism.hadamard.weight_block_sizes has %zu entries, weight_names has %zu",
++                        weight_block_sizes.size(), weight_names.size()));
++            }
++            for (const int32_t bs : weight_block_sizes) {
++                if (bs < 2 || (bs & (bs - 1)) != 0) {
++                    throw std::runtime_error(format("invalid prism.hadamard.weight_block_sizes entry: %d", bs));
++                }
++                min_block_size = std::min(min_block_size, (uint32_t) bs);
++            }
++        }
++
+         if (sign_mode == "explicit") {
+             std::vector<int32_t> sign_widths;
+             std::vector<int32_t> sign_values;
+@@ -2400,7 +2417,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+             }
+             size_t off = 0;
+             for (const int32_t width : sign_widths) {
+-                if (width <= 0 || (uint32_t) width % block_size != 0 || off + width > sign_values.size()) {
++                if (width <= 0 || (uint32_t) width % min_block_size != 0 || off + width > sign_values.size()) {
+                     throw std::runtime_error(format("invalid prism.hadamard sign width: %d", width));
+                 }
+                 if (hdmd.sign_data.count(width)) {
+@@ -2430,6 +2447,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+             case LLM_ARCH_QWEN35:
+             case LLM_ARCH_QWEN35MOE:
+             case LLM_ARCH_QWEN3NEXT:
++            case LLM_ARCH_QWEN4EXP: // hc, PLE, indexer and nextn projections are not foldable kinds, see is_foldable_weight
+                 break;
+             default:
+                 throw std::runtime_error(format(
+@@ -2470,12 +2488,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+             return false;
+         };
+ 
+-        for (const auto & weight_name : weight_names) {
++        for (size_t i = 0; i < weight_names.size(); ++i) {
++            const std::string & weight_name = weight_names[i];
+             if (!is_foldable_weight(weight_name)) {
+                 throw std::runtime_error(format(
+                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
+             }
+-            if (!hdmd.weight_blocks.emplace(weight_name, block_size).second) {
++            const uint32_t weight_block = weight_block_sizes.empty() ? block_size : (uint32_t) weight_block_sizes[i];
++            if (!hdmd.weight_blocks.emplace(weight_name, weight_block).second) {
+                 throw std::runtime_error(format("duplicate prism.hadamard weight: %s", weight_name.c_str()));
+             }
+         }
