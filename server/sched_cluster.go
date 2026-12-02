@@ -11,6 +11,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cluster"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
@@ -18,6 +19,23 @@ import (
 // clusterLocalFitPercent is how much of the local memory a model may use
 // before the scheduler brings in a cluster worker.
 const clusterLocalFitPercent = 90
+
+// placementOptions are the options the placement of model f starts from.
+// llama.cpp refuses -sm tensor for weights folded in a Hadamard-rotated basis
+// (prism.hadamard): the rotation blocks of the inputs of ffn_down,
+// attn_output and ssm_out would straddle the device slices. Unless the
+// request asks for tensor parallelism itself, such a model is placed by the
+// policy as if tensor parallelism were off, so a default or a placement rule
+// does not make it fail to load.
+func placementOptions(model string, f *gguf.Model, opts api.Options) api.Options {
+	if opts.ClusterTensor != nil || f == nil || !f.KV().Has("prism.hadamard.version") {
+		return opts
+	}
+	slog.Debug("no tensor parallelism for a model with Hadamard-folded weights", "model", model)
+	off := false
+	opts.ClusterTensor = &off
+	return opts
+}
 
 // selectModelPlacement is selectLlamaServerPlacementWithReclaim for a named
 // model, so placement rules for single models apply.

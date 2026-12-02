@@ -591,7 +591,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-			loadGpus, launchOpts = selectModelPlacement(req.model.ShortName, systemInfo, gpus, predicted, s.reclaimableLocked(gpus), req.opts)
+			loadGpus, launchOpts = selectModelPlacement(req.model.ShortName, systemInfo, gpus, predicted, s.reclaimableLocked(gpus), placementOptions(req.model.ShortName, f, req.opts))
 			if err := clusterFitError(req.model.ShortName, systemInfo, gpus, loadGpus, predicted, len(s.loaded), launchOpts); err != nil {
 				req.errCh <- err
 				s.loadedMu.Unlock()
