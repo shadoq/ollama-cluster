@@ -23,7 +23,7 @@ index 305aae22a..c529e5412 100644
      LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index b83636631..39e35eac8 100644
+index b83636631..b26752b51 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -2389,6 +2389,23 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
@@ -67,7 +67,15 @@ index b83636631..39e35eac8 100644
                  break;
              default:
                  throw std::runtime_error(format(
-@@ -2470,12 +2488,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2446,6 +2464,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+                 "ssm_out",
++                "indexer.q_proj", "indexer.k_proj", // qwen4exp and minimax-m3 project them from cur with build_lora_mm
+             };
+             if (name == "output.weight") {
+                 return true; // the output head is built through build_lora_mm in every arch
+@@ -2470,12 +2489,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
              return false;
          };
  

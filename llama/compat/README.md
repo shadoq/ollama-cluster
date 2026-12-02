@@ -47,9 +47,10 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
 - `004-hadamard-qwen4exp.patch` - Hadamard-folded weights (`prism.hadamard.*`)
   for ternary models exported by ternary-lab in a rotated basis. It adds
   `qwen4exp` to the architectures allowed to fold weights. Its matmuls go
-  through `build_lora_mm`, `build_moe_ffn` and `build_ffn` like `qwen35`, and
-  the hyper-connection, PLE, indexer and nextn projections are not foldable
-  kinds, so `is_foldable_weight` refuses them. It also adds the optional key
+  through `build_lora_mm`, `build_moe_ffn` and `build_ffn` like `qwen35`. The
+  QSA indexer projections (`indexer.q_proj`, `indexer.k_proj`) also read `cur`
+  through `build_lora_mm`, so they are foldable kinds too. The hyper-connection,
+  PLE and nextn projections are not, so `is_foldable_weight` refuses them. It also adds the optional key
   `prism.hadamard.weight_block_sizes`: an int32 array, one block per entry of
   `weight_names`. Each block must be a power of two of at least 2, and at load
   time it must divide the weight's `ne[0]`. This lets experts with narrow
