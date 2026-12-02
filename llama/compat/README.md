@@ -42,8 +42,9 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   the attention output projection, `ffn_sub_norm` before the FFN down
   projection) in the `qwen35` graph, for ternary BitNet conversions of dense
   Qwen3.5 exported by ternary-lab. Both tensors are optional, so regular
-  Qwen3.5 GGUFs load and compute unchanged. Applies on b11351, b11669,
-  b11901 and b12257.
+  Qwen3.5 GGUFs load and compute unchanged. Rebased on b12910, where
+  `build_lora_mm` and `build_ffn` look up the weight scales themselves and no
+  longer take `*_s` arguments; it does not apply on older tags.
 - `004-hadamard-qwen4exp.patch` - Hadamard-folded weights (`prism.hadamard.*`)
   for ternary models exported by ternary-lab in a rotated basis. It adds
   `qwen4exp` to the architectures allowed to fold weights. Its matmuls go
@@ -61,7 +62,7 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   matmul without its transform. `prism.hadamard.gdn_v_grouped` works for
   `qwen4exp` unchanged: its converter inherits the `qwen35` value-head reorder,
   and the model reads `ssm_dt_rank`/`ssm_n_group` the same way. Applies on
-  b12257, b12734 and b12816. Drop the architecture case once upstream lists
+  b12910, which also lists LFM3 and the `shortconv` projections. Drop the architecture case once upstream lists
   `qwen4exp`, and the block-size key once upstream supports more than one
   block size.
 - `compat.cmake` - CMake glue that invokes the shared

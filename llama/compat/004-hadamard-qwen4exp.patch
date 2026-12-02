@@ -1,8 +1,8 @@
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 327e62571..b06c953b2 100644
+index e78c3d2a8..5e627f042 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -533,6 +533,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -535,6 +535,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS,          "prism.hadamard.sign_widths"          },
      { LLM_KV_PRISM_HADAMARD_SIGN_VALUES,          "prism.hadamard.sign_values"          },
      { LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,         "prism.hadamard.weight_names"         },
@@ -11,10 +11,10 @@ index 327e62571..b06c953b2 100644
      { LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,        "prism.hadamard.gdn_v_grouped"        },
  
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 305aae22a..c529e5412 100644
+index 03e8b8c80..c1e0d7814 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -530,6 +530,7 @@ enum llm_kv {
+@@ -532,6 +532,7 @@ enum llm_kv {
      LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS,
      LLM_KV_PRISM_HADAMARD_SIGN_VALUES,
      LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,
@@ -23,10 +23,10 @@ index 305aae22a..c529e5412 100644
      LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index b83636631..b26752b51 100644
+index 7b6e9ea11..7d850ee4a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2389,6 +2389,23 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2215,6 +2215,23 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
              throw std::runtime_error("prism.hadamard.weight_names is empty");
          }
  
@@ -50,7 +50,7 @@ index b83636631..b26752b51 100644
          if (sign_mode == "explicit") {
              std::vector<int32_t> sign_widths;
              std::vector<int32_t> sign_values;
-@@ -2400,7 +2417,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2226,7 +2243,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
              }
              size_t off = 0;
              for (const int32_t width : sign_widths) {
@@ -59,23 +59,23 @@ index b83636631..b26752b51 100644
                      throw std::runtime_error(format("invalid prism.hadamard sign width: %d", width));
                  }
                  if (hdmd.sign_data.count(width)) {
-@@ -2430,6 +2447,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2257,6 +2274,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
              case LLM_ARCH_QWEN35:
              case LLM_ARCH_QWEN35MOE:
              case LLM_ARCH_QWEN3NEXT:
-+            case LLM_ARCH_QWEN4EXP: // hc, PLE, indexer and nextn projections are not foldable kinds, see is_foldable_weight
++            case LLM_ARCH_QWEN4EXP: // hc, PLE and nextn projections are not foldable kinds, see is_foldable_weight
                  break;
              default:
                  throw std::runtime_error(format(
-@@ -2446,6 +2464,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
-                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+@@ -2274,6 +2292,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                  "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                  "ssm_out",
+                 "shortconv.in_proj", "shortconv.out_proj",
 +                "indexer.q_proj", "indexer.k_proj", // qwen4exp and minimax-m3 project them from cur with build_lora_mm
              };
              if (name == "output.weight") {
                  return true; // the output head is built through build_lora_mm in every arch
-@@ -2470,12 +2489,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2298,12 +2317,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
              return false;
          };
  

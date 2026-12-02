@@ -1,18 +1,8 @@
-Optional SubLN norms for the qwen35 architecture (dense Qwen3.5).
-
-A ternary BitNet b1.58 conversion of Qwen3.5 (ternary-lab) adds an RMS norm on
-the input of the full-attention output projection (attn_sub_norm, after the
-sigmoid gate) and on the input of the FFN down projection (ffn_sub_norm, after
-silu(gate) * up). The Gated DeltaNet output projection has none. Both tensors
-are loaded as optional, so regular Qwen3.5 GGUFs load and compute exactly as
-before; when present, the norm is applied right before wo / ffn_down.
-Not upstream; drop it if llama.cpp gains sub-norm support for qwen35.
-
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index a1e2635..4e68a8a 100644
+index 129f6ddc4..1c0f700b9 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -71,6 +71,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+@@ -78,6 +78,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
              // Q/K normalization for attention layers
              layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
              layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, flags);
@@ -22,7 +12,7 @@ index a1e2635..4e68a8a 100644
          } else {
              // Linear attention (gated delta net) specific tensors
              // Create tensors with calculated dimensions
-@@ -88,6 +91,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+@@ -102,6 +105,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
          layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, flags);
          layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, flags);
          layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, flags);
@@ -32,7 +22,7 @@ index a1e2635..4e68a8a 100644
      };
  
      auto load_block_mtp = [&](int il) {
-@@ -326,6 +332,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+@@ -351,6 +357,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
      cur = ggml_mul(ctx0, cur, gate_sigmoid);
      cb(cur, "attn_gated", il);
  
@@ -41,19 +31,19 @@ index a1e2635..4e68a8a 100644
 +        cb(cur, "attn_sub_norm", il);
 +    }
 +
-     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+     cur = build_lora_mm(model.layers[il].wo, cur);
      cb(cur, "attn_output", il);
  
-@@ -471,6 +482,24 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
+@@ -498,6 +509,24 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
      // Qwen3.5 does not use MoE FFN
      GGML_ASSERT(model.layers[il].ffn_gate_inp == nullptr);
  
 +    if (model.layers[il].ffn_sub_norm) {
 +        // SubLN sits between the gated activation and the down projection, so build_ffn stops before ffn_down
 +        cur = build_ffn(cur,
-+            model.layers[il].ffn_up, NULL, model.layers[il].ffn_up_s,
-+            model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-+            NULL, NULL, NULL,
++            model.layers[il].ffn_up, NULL,
++            model.layers[il].ffn_gate, NULL,
++            NULL, NULL,
 +            NULL,
 +            LLM_FFN_SILU, LLM_FFN_PAR, il);
 +        cb(cur, "ffn_sub_out", il);
@@ -61,11 +51,11 @@ index a1e2635..4e68a8a 100644
 +        cur = build_norm(cur, model.layers[il].ffn_sub_norm, nullptr, LLM_NORM_RMS, il);
 +        cb(cur, "ffn_sub_norm", il);
 +
-+        cur = build_lora_mm(model.layers[il].ffn_down, cur, model.layers[il].ffn_down_s);
++        cur = build_lora_mm(model.layers[il].ffn_down, cur);
 +        cb(cur, "ffn_out", il);
 +        return cur;
 +    }
 +
      cur = build_ffn(cur,
-         model.layers[il].ffn_up, NULL, model.layers[il].ffn_up_s,
-         model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
+         model.layers[il].ffn_up, NULL,
+         model.layers[il].ffn_gate, NULL,
