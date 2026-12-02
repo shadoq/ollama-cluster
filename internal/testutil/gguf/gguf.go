@@ -145,6 +145,7 @@ func writeKeyValue(w io.Writer, architecture, key string, value any) error {
 		!strings.HasPrefix(key, "general.") &&
 		!strings.HasPrefix(key, "adapter.") &&
 		!strings.HasPrefix(key, "split.") &&
+		!strings.HasPrefix(key, "prism.") &&
 		!strings.HasPrefix(key, "tokenizer.") {
 		key = architecture + "." + key
 	}

@@ -28,7 +28,7 @@ const clusterLocalFitPercent = 90
 // policy as if tensor parallelism were off, so a default or a placement rule
 // does not make it fail to load.
 func placementOptions(model string, f *gguf.Model, opts api.Options) api.Options {
-	if opts.ClusterTensor != nil || f == nil || !f.KV().Has("prism.hadamard.version") {
+	if opts.ClusterTensor != nil || f == nil || !f.KV().ExactKeyValue("prism.hadamard.version").Valid() {
 		return opts
 	}
 	slog.Debug("no tensor parallelism for a model with Hadamard-folded weights", "model", model)

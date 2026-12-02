@@ -17,8 +17,8 @@ func TestPlacementOptionsHadamard(t *testing.T) {
 		}
 		return f
 	}
-	plain := read(t, nil)
-	folded := read(t, map[string]any{"prism.hadamard.version": uint32(1)})
+	plain := read(t, map[string]any{"general.architecture": "qwen4exp"})
+	folded := read(t, map[string]any{"general.architecture": "qwen4exp", "prism.hadamard.version": uint32(1)})
 	on, off := true, false
 
 	for _, tt := range []struct {
