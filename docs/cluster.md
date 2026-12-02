@@ -158,6 +158,60 @@ ollama cluster pull unsloth/Qwen3-4B-GGUF:Q4_K_M         # -> hf.co/unsloth/Qwen
 - `models` lists copies and which one Ollama loads; `copy <repo> <location>` copies a repository (Ollama switches to it when the location is better); `drop <repo> <location>` deletes one copy only when every file of it exists in another copy with the same sha256 (another copy may hold other quantizations); a file Ollama loads needs a copy outside archive locations. If a link cannot be switched, the copy is put back and nothing is deleted.
 - `import <hf-cache> [repo...]` turns a Hugging Face cache (`models--owner--repo/snapshots/...`) into copies by moving the files within the same disk and leaving links behind, so tools using the cache keep working. A 140 GB model moves in under a second. Run it as the owner of the cache (for a root-owned cache: as root, e.g. in the cluster image with the disk mounted).
 
+## Copy a model to another Ollama
+
+One Ollama cannot pull a model from another Ollama directly. To get a model from the cluster machine to another computer (e.g. a Windows laptop with this fork in `C:\Programy\ollama-cluster`), use one of these. Models that need this fork (TQ2_0 ternary weights, `prism.hadamard`, `qwen4exp`) load only on an Ollama built from this repository, also on the receiving side.
+
+### Through a registry (the whole model, one command per side)
+
+Ollama pushes to and pulls from any OCI registry. A temporary registry on the cluster machine keeps the template, parameters, projector and license with the weights:
+
+```sh
+# on the cluster machine
+docker run -d --rm -p 5000:5000 --name tmp-registry registry:2
+ollama cp triq-27b-a3b-v1:q2_0 <cluster-ip>:5000/local/triq-27b-a3b-v1:q2_0
+ollama push --insecure <cluster-ip>:5000/local/triq-27b-a3b-v1:q2_0
+```
+
+```powershell
+# on the other computer, with its Ollama running
+.\ollama.exe pull --insecure <cluster-ip>:5000/local/triq-27b-a3b-v1:q2_0
+.\ollama.exe cp <cluster-ip>:5000/local/triq-27b-a3b-v1:q2_0 triq-27b-a3b-v1:q2_0
+.\ollama.exe rm <cluster-ip>:5000/local/triq-27b-a3b-v1:q2_0     # only the name; the files stay
+```
+
+```sh
+# on the cluster machine, when done
+ollama rm <cluster-ip>:5000/local/triq-27b-a3b-v1:q2_0
+docker stop tmp-registry          # --rm: the registry and its copy of the model are deleted
+```
+
+`--insecure` is needed because the registry speaks plain HTTP; keep it on a trusted network and stop it afterwards. With Ollama in Docker, run the `ollama` commands in the container (`docker exec ollama ollama ...`).
+
+### By copying the GGUF file
+
+A model made from one GGUF file (no projector, no adapter) can be copied as a file and created again:
+
+```sh
+ollama show triq-27b-a3b-v1:q2_0 --modelfile      # FROM <blob path>, TEMPLATE, PARAMETER lines
+```
+
+The `FROM` line names the blob, `<OLLAMA_MODELS>/blobs/sha256-<sum>`; with Ollama in Docker that is the path inside the container (e.g. `/root/.ollama` is `~/data/ollama` on the host). Copy that file, check it with `sha256sum` (the name is its sum), and on the other computer write a Modelfile with the copied file in `FROM` and the other lines unchanged:
+
+```powershell
+scp user@<cluster-ip>:<host path of the blob> D:\models\triq-27b-a3b-v1-q2_0.gguf
+# Modelfile; on Windows write the path with forward slashes, "D:\m..." breaks on escapes like \t
+#   FROM D:/models/triq-27b-a3b-v1-q2_0.gguf
+#   TEMPLATE {{ .Prompt }}
+.\ollama.exe create triq-27b-a3b-v1:q2_0 -f Modelfile
+```
+
+`create` copies the file into its own store, so the copied `.gguf` can be deleted afterwards.
+
+### Without copying
+
+To only use a model of the cluster from another computer, point the client at the cluster: `$env:OLLAMA_HOST="<cluster-ip>:11434"; .\ollama.exe run triq-27b-a3b-v1:q2_0`. The model then runs on the cluster machine.
+
 ## Measured on two DGX Spark (ASUS Ascent GX10) connected 200 Gb/s
 
 llama.cpp b11351 in Ollama 0.40.3-cluster, every model from the Ollama store as installed, context 32768 per slot, 256 generated tokens, generation speed of one warm run (model already loaded; measured with the earlier version of `bench`, before it reported pp512/tg128). "Load" is the cold start. "2 nodes" forces the split with `cluster_split: true`, so it also shows the price of the split for models that fit on one machine; Ollama splits on its own only what does not fit. Measured 2026-10-14 with `ollama cluster bench <model> --json`, one model at a time, with the company traffic paused; embedding models are left out. RDMA (RoCEv2) between the machines.

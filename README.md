@@ -24,7 +24,7 @@ ollama cluster init                                        # checks only, change
 ollama cluster add user@10.100.48.2 --image ollama-cluster:0.40.4-cluster
 ```
 
-Requirements, what `add` changes, and how to undo it (`ollama cluster remove`): [docs/cluster.md](docs/cluster.md#requirements).
+Requirements, what `add` changes, and how to undo it (`ollama cluster remove`): [docs/cluster.md](docs/cluster.md#requirements). To copy a model from the cluster to another computer (through a temporary registry or as a GGUF file): [docs/cluster.md](docs/cluster.md#copy-a-model-to-another-ollama).
 
 ### Measured
 
