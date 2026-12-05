@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cluster"
+	modelpkg "github.com/ollama/ollama/types/model"
 )
 
 // benchPrompt is the prompt of the generation test (tg): it asks for a long
@@ -91,20 +93,50 @@ func formatRate(xs []float64) string {
 	return fmt.Sprintf("%.2f ± %.2f", mean, std)
 }
 
+// benchSettings are the flags of one bench command, shared by every model.
+type benchSettings struct {
+	tokens, promptTokens, repeat, numCtx int
+	only                                 string
+	think                                string // --think: "", "all" or a comma separated list of levels
+	thinkMaxTokens                       int
+}
+
 func benchCmd() *cobra.Command {
-	var tokens, promptTokens, repeat, numCtx int
-	var yes, asJSON bool
-	var only string
+	var s benchSettings
+	var yes, asJSON, all bool
+	var match string
 	cmd := &cobra.Command{
-		Use:   "bench <model>",
-		Short: "Measure a model (pp512, tg128) on this machine alone, split, on the worker first and tensor parallel",
-		Args:  cobra.ExactArgs(1),
+		Use:   "bench [<model> | --all | --match <regexp>]",
+		Short: "Measure models (pp512, tg128) on this machine alone, split, on the worker first and tensor parallel",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			model := args[0]
-			if tokens < 1 || promptTokens < 16 || repeat < 1 {
-				return errors.New("--tokens must be at least 1, --prompt-tokens at least 16 and --repeat at least 1")
+			if s.tokens < 1 || s.promptTokens < 16 || s.repeat < 1 || s.thinkMaxTokens < 64 {
+				return errors.New("--tokens must be at least 1, --prompt-tokens at least 16, --repeat at least 1 and --think-max-tokens at least 64")
 			}
+			chosen := 0
+			for _, c := range []bool{len(args) == 1, all, match != ""} {
+				if c {
+					chosen++
+				}
+			}
+			if chosen != 1 {
+				return errors.New("give one model, --all or --match <regexp>")
+			}
+			var re *regexp.Regexp
+			if match != "" {
+				var err error
+				if re, err = regexp.Compile(match); err != nil {
+					return fmt.Errorf("--match: %w", err)
+				}
+			}
+			if _, err := benchModes(s.only); err != nil {
+				return err
+			}
+			if _, err := parseThinkSpec(s.think); err != nil {
+				return err
+			}
+
 			m, err := detectMain(ctx, cmd)
 			if err != nil {
 				return err
@@ -113,54 +145,37 @@ func benchCmd() *cobra.Command {
 				return m.statusErr
 			}
 
-			var ps api.ProcessResponse
-			_ = m.api.do(ctx, http.MethodGet, "/api/ps", nil, &ps)
-			for _, p := range ps.Models {
-				if sameModel(p.Name, model) && !yes && !confirm(fmt.Sprintf("%s is loaded and may be in use; unload it for the benchmark?", model), false) {
-					return errors.New("nothing was changed")
-				}
-			}
-
 			// with --json stdout carries only the JSON
 			var progress io.Writer = os.Stdout
 			if asJSON {
 				progress = os.Stderr
 			}
 
-			modes, err := benchModes(only)
-			if err != nil {
-				return err
-			}
-			if len(m.status.Config.ActiveWorkers()) == 0 {
-				modes = []string{modeHere}
+			var models []string
+			if len(args) == 1 {
+				models = args
+			} else {
+				if models, err = benchModelList(ctx, m.api, re); err != nil {
+					return err
+				}
+				if len(models) == 0 {
+					return errors.New("no installed model to benchmark matches")
+				}
+				fmt.Fprintf(progress, "%d models to benchmark: %s\n", len(models), strings.Join(models, ", "))
 			}
 
-			// a model larger than this machine never runs here alone: on a
-			// shared-memory GPU the attempt would starve the whole machine
-			if modes[0] == modeHere {
-				var tags api.ListResponse
-				_ = m.api.do(ctx, http.MethodGet, "/api/tags", nil, &tags)
-				// free memory once the loaded models are unloaded
-				var free uint64
-				for _, d := range m.status.Devices {
-					if !d.Remote {
-						free += d.FreeMemory
+			var ps api.ProcessResponse
+			_ = m.api.do(ctx, http.MethodGet, "/api/ps", nil, &ps)
+			var loaded []string
+			for _, p := range ps.Models {
+				for _, model := range models {
+					if sameModel(p.Name, model) {
+						loaded = append(loaded, model)
 					}
 				}
-				for _, l := range m.status.Loaded {
-					for _, d := range l.Devices {
-						if !d.Remote {
-							free += d.Size
-						}
-					}
-				}
-				for _, t := range tags.Models {
-					if sameModel(t.Name, model) && free > 0 && uint64(t.Size) > free*9/10 {
-						fmt.Fprintf(progress, "- this machine alone: skipped, %s does not fit in the %s this machine can free\n", humanBytes(uint64(t.Size)), humanBytes(free))
-						modes = modes[1:]
-						break
-					}
-				}
+			}
+			if len(loaded) > 0 && !yes && !confirm(fmt.Sprintf("%s loaded and may be in use; unload for the benchmark?", strings.Join(loaded, ", ")+map[bool]string{true: " is", false: " are"}[len(loaded) == 1]), false) {
+				return errors.New("nothing was changed")
 			}
 
 			// from here a stopped benchmark (Ctrl+C, kill) still restores the
@@ -168,94 +183,224 @@ func benchCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			// the worker-first runs use a placement rule for this model only;
-			// the rule it had before comes back at the end
-			if slices.Contains(modes, modeWorker) {
-				cfg := m.config()
-				prev, had := cfg.Models[model]
-				rules := map[string]string{model: cluster.PlaceWorker}
-				for k, v := range cfg.Models {
-					if k != model {
-						rules[k] = v
-					}
+			hw := hardwareLabel(ctx, m)
+			var results []modelBench
+			for i, model := range models {
+				if len(models) > 1 {
+					fmt.Fprintf(progress, "\n[%d/%d] %s\n", i+1, len(models), model)
 				}
-				cfg.Models = rules
-				if err := m.api.saveConfig(ctx, cfg); err != nil {
-					return fmt.Errorf("setting the worker rule for the benchmark: %w", err)
-				}
-				defer func() {
-					cfg := m.config()
-					delete(cfg.Models, model)
-					if had {
-						cfg.Models[model] = prev
-					}
-					if err := m.api.saveConfig(context.WithoutCancel(ctx), cfg); err != nil {
-						fmt.Fprintf(os.Stderr, "Warning: could not restore the placement rule of %s: %v (ollama cluster policy model %s auto)\n", model, err, model)
-					}
-				}()
-			}
-
-			b := &bencher{api: m.api, model: model, ppTokens: promptTokens, tgTokens: tokens, numCtx: numCtx}
-			var runs []benchRun
-			for _, mode := range modes {
-				for _, cold := range []bool{true, false} {
-					label := map[string]string{modeHere: "this machine", modeSplit: "two machines", modeWorker: "worker first", modeTensor: "tensor parallel"}[mode]
-					n := repeat
-					if cold {
-						label += ", cold"
-						unload(ctx, m.api, model)
-						n = 1
+				res := benchModel(ctx, m, model, s, progress)
+				results = append(results, res)
+				if !asJSON {
+					fmt.Printf("\n%s - %s, llama.cpp %s\n", model, hw, m.status.LlamaCpp)
+					if res.err != nil {
+						fmt.Printf("%v\n", res.err)
 					} else {
-						label += ", warm"
-					}
-					fmt.Fprintf(progress, "- %s ...\n", label)
-					var r benchRun
-					for i := range n {
-						one := b.once(ctx, mode)
-						if i == 0 {
-							r = one
-						} else if one.err == nil {
-							r.add(one)
-						} else {
-							r.err = one.err
-						}
-						if r.err != nil || ctx.Err() != nil {
-							break
-						}
-					}
-					if mode == modeWorker && r.err == nil && r.local == 0 {
-						label = strings.Replace(label, "worker first", "worker only", 1)
-					}
-					r.label, r.cold = label, cold
-					runs = append(runs, r)
-					if r.err != nil {
-						fmt.Fprintf(progress, "  %v\n", r.err)
-						break
+						printBench(os.Stdout, s.promptTokens, s.tokens, s.repeat, res.runs)
+						printThink(os.Stdout, res.think)
 					}
 				}
 				if ctx.Err() != nil {
 					break
 				}
 			}
-			unload(context.WithoutCancel(ctx), m.api, model)
 
-			hw := hardwareLabel(ctx, m)
 			if asJSON {
-				return printJSON(benchJSON(model, hw, m.status.LlamaCpp, promptTokens, tokens, runs))
+				out := make([]benchResult, len(results))
+				for i, r := range results {
+					out[i] = r.export(hw, m.status.LlamaCpp, s.promptTokens, s.tokens)
+				}
+				if len(args) == 1 {
+					return printJSON(out[0])
+				}
+				return printJSON(out)
 			}
-			fmt.Printf("\n%s - %s, llama.cpp %s\n", model, hw, m.status.LlamaCpp)
-			printBench(os.Stdout, promptTokens, tokens, repeat, runs)
+			if len(models) > 1 {
+				fmt.Println()
+				printBenchSummary(os.Stdout, s.tokens, results)
+			}
 			return nil
 		},
 	}
-	cmd.Flags().IntVar(&tokens, "tokens", 128, "tokens to generate in the generation test (tg)")
-	cmd.Flags().IntVar(&promptTokens, "prompt-tokens", 512, "prompt length of the prompt processing test (pp)")
-	cmd.Flags().IntVarP(&repeat, "repeat", "r", 3, "repetitions of each warm test")
-	cmd.Flags().IntVar(&numCtx, "context", defaultContextLength, "context length (num_ctx) of the runs")
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "unload the model without asking")
-	cmd.Flags().StringVar(&only, "only", "", "placements to run, comma separated: here (or local), split, worker, tensor (default: all)")
+	cmd.Flags().IntVar(&s.tokens, "tokens", 128, "tokens to generate in the generation test (tg)")
+	cmd.Flags().IntVar(&s.promptTokens, "prompt-tokens", 512, "prompt length of the prompt processing test (pp)")
+	cmd.Flags().IntVarP(&s.repeat, "repeat", "r", 3, "repetitions of each warm test")
+	cmd.Flags().IntVar(&s.numCtx, "context", defaultContextLength, "context length (num_ctx) of the runs")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "unload the models without asking")
+	cmd.Flags().StringVar(&s.only, "only", "", "placements to run, comma separated: here (or local), split, worker, tensor (default: all)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the results as JSON on stdout (progress goes to stderr)")
+	cmd.Flags().BoolVar(&all, "all", false, "benchmark every installed model that generates text (smallest first)")
+	cmd.Flags().StringVar(&match, "match", "", "benchmark the installed models whose name matches this regular expression")
+	cmd.Flags().StringVar(&s.think, "think", "", "also solve tasks with known answers at these thinking levels: all (the levels each model offers) or a list such as off,on or off,low,high")
+	cmd.Flags().IntVar(&s.thinkMaxTokens, "think-max-tokens", 8192, "the most tokens (thinking and answer) a model may spend on one task")
 	return cmd
+}
+
+// benchModelList returns the installed local models that generate text, the
+// smallest first, optionally only those whose name matches re.
+func benchModelList(ctx context.Context, a *apiClient, re *regexp.Regexp) ([]string, error) {
+	var tags api.ListResponse
+	if err := a.do(ctx, http.MethodGet, "/api/tags", nil, &tags); err != nil {
+		return nil, err
+	}
+	list := slices.DeleteFunc(tags.Models, func(t api.ListModelResponse) bool {
+		return t.RemoteModel != "" || t.Size == 0 || (re != nil && !re.MatchString(t.Name))
+	})
+	slices.SortStableFunc(list, func(x, y api.ListModelResponse) int { return cmpInt64(x.Size, y.Size) })
+	var models []string
+	for _, t := range list {
+		var show api.ShowResponse
+		if err := a.do(ctx, http.MethodPost, "/api/show", map[string]any{"model": t.Name}, &show); err != nil {
+			continue
+		}
+		if slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
+			models = append(models, t.Name)
+		}
+	}
+	return models, nil
+}
+
+func cmpInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+// modelBench is the outcome of benchmarking one model.
+type modelBench struct {
+	model string
+	size  uint64
+	err   error // the model could not be benchmarked at all
+	runs  []benchRun
+	think []thinkRun
+}
+
+// benchModel measures one model in every placement of s.only, then, with
+// --think, solves the tasks at each thinking level. It leaves the model
+// unloaded and its placement rule as it was.
+func benchModel(ctx context.Context, m *mainOllama, model string, s benchSettings, progress io.Writer) (res modelBench) {
+	res.model = model
+	modes, _ := benchModes(s.only)
+	if len(m.status.Config.ActiveWorkers()) == 0 {
+		modes = []string{modeHere}
+	}
+
+	var tags api.ListResponse
+	_ = m.api.do(ctx, http.MethodGet, "/api/tags", nil, &tags)
+	for _, t := range tags.Models {
+		if sameModel(t.Name, model) {
+			res.size = uint64(t.Size)
+		}
+	}
+
+	// a model larger than this machine never runs here alone: on a
+	// shared-memory GPU the attempt would starve the whole machine
+	if modes[0] == modeHere && res.size > 0 {
+		if st, err := m.api.status(ctx); err == nil {
+			// free memory once the loaded models are unloaded
+			var free uint64
+			for _, d := range st.Devices {
+				if !d.Remote {
+					free += d.FreeMemory
+				}
+			}
+			for _, l := range st.Loaded {
+				for _, d := range l.Devices {
+					if !d.Remote {
+						free += d.Size
+					}
+				}
+			}
+			if free > 0 && res.size > free*9/10 {
+				fmt.Fprintf(progress, "- this machine alone: skipped, %s does not fit in the %s this machine can free\n", humanBytes(res.size), humanBytes(free))
+				modes = modes[1:]
+			}
+		}
+	}
+
+	// the worker-first runs use a placement rule for this model only;
+	// the rule it had before comes back at the end
+	if slices.Contains(modes, modeWorker) {
+		cfg := m.config()
+		prev, had := cfg.Models[model]
+		rules := map[string]string{model: cluster.PlaceWorker}
+		for k, v := range cfg.Models {
+			if k != model {
+				rules[k] = v
+			}
+		}
+		cfg.Models = rules
+		if err := m.api.saveConfig(ctx, cfg); err != nil {
+			res.err = fmt.Errorf("setting the worker rule for the benchmark: %w", err)
+			return res
+		}
+		defer func() {
+			cfg := m.config()
+			delete(cfg.Models, model)
+			if had {
+				cfg.Models[model] = prev
+			}
+			if err := m.api.saveConfig(context.WithoutCancel(ctx), cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not restore the placement rule of %s: %v (ollama cluster policy model %s auto)\n", model, err, model)
+			}
+		}()
+	}
+	defer unload(context.WithoutCancel(ctx), m.api, model)
+
+	b := &bencher{api: m.api, model: model, ppTokens: s.promptTokens, tgTokens: s.tokens, numCtx: s.numCtx}
+	thinkMode := "" // the last placement that worked: the model is still loaded there for the thinking tasks
+	for _, mode := range modes {
+		for _, cold := range []bool{true, false} {
+			label := modeLabels[mode]
+			n := s.repeat
+			if cold {
+				label += ", cold"
+				unload(ctx, m.api, model)
+				n = 1
+			} else {
+				label += ", warm"
+			}
+			fmt.Fprintf(progress, "- %s ...\n", label)
+			var r benchRun
+			for i := range n {
+				one := b.once(ctx, mode)
+				if i == 0 {
+					r = one
+				} else if one.err == nil {
+					r.add(one)
+				} else {
+					r.err = one.err
+				}
+				if r.err != nil || ctx.Err() != nil {
+					break
+				}
+			}
+			if mode == modeWorker && r.err == nil && r.local == 0 {
+				label = strings.Replace(label, "worker first", "worker only", 1)
+			}
+			r.label, r.cold = label, cold
+			res.runs = append(res.runs, r)
+			if r.err != nil {
+				fmt.Fprintf(progress, "  %v\n", r.err)
+				break
+			}
+			if !cold {
+				thinkMode = mode
+			}
+		}
+		if ctx.Err() != nil {
+			return res
+		}
+	}
+
+	if s.think != "" && thinkMode != "" {
+		res.think = b.thinkSuite(ctx, thinkMode, s, progress)
+	}
+	return res
 }
 
 func unload(ctx context.Context, a *apiClient, model string) {
@@ -461,11 +606,26 @@ func firstLine(s string) string {
 
 type benchResult struct {
 	Model        string           `json:"model"`
+	Size         uint64           `json:"size,omitempty"`
 	Hardware     string           `json:"hardware"`
 	LlamaCpp     string           `json:"llama_cpp"`
 	PromptTokens int              `json:"prompt_tokens"`
 	Tokens       int              `json:"tokens"`
+	Error        string           `json:"error,omitempty"`
 	Runs         []benchRunResult `json:"runs"`
+	Thinking     []thinkRunResult `json:"thinking,omitempty"`
+}
+
+func (r modelBench) export(hw, llamaCpp string, ppTokens, tokens int) benchResult {
+	res := benchJSON(r.model, hw, llamaCpp, ppTokens, tokens, r.runs)
+	res.Size = r.size
+	if r.err != nil {
+		res.Error = firstLine(r.err.Error())
+	}
+	for _, t := range r.think {
+		res.Thinking = append(res.Thinking, t.export())
+	}
+	return res
 }
 
 type benchRunResult struct {

@@ -210,8 +210,27 @@ The model is unloaded between runs, so applications using it wait; you are
 asked first when it is loaded (or use --yes). A model that cannot fit here
 alone is not run here. Use it to decide where a model should go: split by
 layers, a model that fits one machine is faster there; tensor parallel
-usually generates faster than one machine.`,
+usually generates faster than one machine.
+
+Many models: --all measures every installed model that generates text
+(embedding models are left out), --match <regexp> those whose name matches,
+the smallest first. Each model gets its own table as it finishes, and a
+summary at the end lists warm generation per placement. Ctrl+C stops after
+restoring the placement rule of the current model.
+
+Thinking: --think also gives each model six short tasks with known
+integer answers (temperature 0) at each thinking level, on the warm model in
+the last placement that worked. --think all takes the levels the model
+offers (e.g. low, medium, high for gpt-oss; off, low, high, xhigh for
+Qwen4; off, on for qwen3.5); --think off,high takes those of the list the
+model offers. A model without thinking solves the tasks once. The table
+shows correct answers, thinking and answer tokens, the time to the first
+token of the answer, the whole time and the generation speed; a task may
+use at most --think-max-tokens tokens.`,
 		example: `  ollama cluster bench qwen3.5:122b
+  ollama cluster bench --all --only here --repeat 1 --yes
+  ollama cluster bench --match '^qwen3[.]5' --think all
+  ollama cluster bench --match 'gpt-oss|qwen4' --think off,low,high --json > bench.json
   ollama cluster bench qwen3.5:122b --only split,worker --repeat 5
   ollama cluster bench llama3.1:8b --prompt-tokens 2048 --tokens 256
   ollama cluster bench gpt-oss:120b --only worker --json
