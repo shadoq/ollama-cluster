@@ -68,9 +68,10 @@ sudo iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.
 | `ollama cluster ls [filter] [--files]` | every model with parameters, quantization, trained context, capabilities, whether it fits this machine or needs the worker (estimate), and where its files are: the Ollama store or a repository copy |
 | `ollama cluster ps` | loaded models with memory per machine, context in use, parallel slots, active requests and when they unload; free memory and state of each machine |
 | `ollama cluster policy` | shows or sets where models go: `policy set auto\|spread\|worker-first [--from GB] [--keep-free-here GB]`, `policy tensor on\|off`, `policy model <name> here\|split\|worker\|tensor\|auto` |
+| `ollama cluster tune [<model>]` | shows or sets how one model runs on this machine: drafts, parallel slots, MoE experts in RAM with a GPU cache ([How one model runs here](#how-one-model-runs-here)) |
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |
 | `ollama cluster mv <model>... <location\|store>` | moves the files of rarely used models to another location and leaves links, so they free the fast disk and keep working; `store` brings them back ([Move models to another disk](#move-models-to-another-disk)) |
-| `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--all` or `--match <regexp>` measure many installed models one after another and end with a summary; `--think all` (or `--think off,low,high`) also has each model solve six tasks with known answers at every thinking level it offers and reports correct answers, thinking tokens and time to the answer |
+| `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--all` or `--match <regexp>` measure many installed models one after another and end with a summary; `--think all` (or `--think off,low,high`) also has each model solve six tasks with known answers at every thinking level it offers and reports correct answers, thinking tokens and time to the answer; `--tune` searches the best run settings of the model here and saves them as its profile |
 | `ollama cluster upgrade [--image ...]` | after an update: recreates Ollama when its image tag points to a newer build and brings the workers to the same image; other settings (also the context limit) stay as they are |
 | `ollama cluster remove` | removes the worker, takes it out of the configuration and recreates the Ollama container exactly as it was before `add` |
 
@@ -110,6 +111,38 @@ When it is used: one GPU here, one worker GPU, a free slot on the worker, and ha
 The RPC server of llama.cpp serves one client at a time, so the worker runs one RPC server per model, a slot. The first one (`rpc_port`, 50052) always runs; when a model needs the worker and no slot is free, Ollama asks the worker for one (`POST /v1/slots/acquire` on the status port) and the worker starts the next RPC server, up to `max_slots` (3 by default, at most 7). The ports of the slots follow the RPC port and skip the status port: 50052, 50054, 50055. A slot is reserved for the model that got it until its llama-server connects, at most 30 s. A released extra slot is kept for `slot_idle` (1800 s by default) for the next model and then stopped; each idle RPC server holds a GPU context of its own. Set both with `ollama cluster add --max-slots N --slot-idle 30m` (stored in `cluster.json` as `max_slots` and `slot_idle` in seconds, passed again by `ollama cluster upgrade`).
 
 The scheduler sees the worker GPU as one device whichever slot a model uses, so it counts the memory of all models on it, and the worker reports its real free memory until all slots hold a model. `ollama cluster ps` shows the worker as `1 of 3 slots used` and a model on a slot other than the first as `<worker>#1`. `ollama cluster ps` shows `tensor: here ... + <worker> ...`; llama-server reports the split buffers as one device (`Meta()`) with the size each GPU holds, and Ollama counts that size on each machine.
+
+## How one model runs here
+
+The policy decides where a model goes; its profile decides how it runs on this machine. A profile lives in `cluster.json` under `tuning`, by model name, and holds:
+
+| Setting | `ollama cluster tune` flag | Effect |
+|---|---|---|
+| `draft` | `--draft N` | `draft_num_predict`: tokens MTP or a draft model guesses ahead; 0 turns it off. Many library models set 4 |
+| `parallel` | `--parallel N` | parallel slots for this model instead of `OLLAMA_NUM_PARALLEL`; a model loaded with another number is loaded again |
+| `cpu_moe` | `--cpu-moe on` | the MoE experts stay in RAM (`--cpu-moe`), the rest of every layer on the GPU (`-ngl 999`) |
+| `moe_cache_mib` | `--moe-cache MiB` | GPU memory that caches the experts used most (`--moe-cache-mib`) |
+
+A profile wins over the model's own parameters (Modelfile) and loses to the options of a request, so an application that sends `draft_num_predict` itself still gets its value. `cpu_moe` and `moe_cache_mib` are also plain options of a request or a Modelfile. Experts in RAM are ignored while a model is split across the worker: llama-server would keep the experts of the whole model on this machine. The MoE cache counts as GPU memory of the model (`ollama ps`, scheduler), the experts in RAM as memory of this machine.
+
+`ollama cluster bench <model> --tune` finds the profile. Every variant loads cold and is measured warm, with a different prompt in every generation run so a cache of experts cannot replay the last answer (with one prompt repeated the result was 40 % too good). It measures:
+
+1. the model's own settings;
+2. for a model with MTP layers or a draft model: `draft_num_predict` 0, 1, 2 and 4 (`--tune-drafts`);
+3. for a MoE model larger than a GPU with memory of its own: experts in RAM with caches of 40, 55 and 70 % of the GPU memory (`--tune-cache`), without drafts, then the best cache with the best draft count. Not tried on a GPU that shares the system memory (DGX Spark, Apple): there is nothing to move;
+4. with `--tune-parallel 1,4`: those slot counts.
+
+`--goal tg` (default) picks the fastest generation, `pp` the fastest prompt processing, `mix` the geometric mean. A variant has to beat the model's own settings by 3 %. It is saved after a question or with `--apply`, together with the numbers, the model digest, the GPU and the llama.cpp build; `ollama cluster tune` shows a profile measured for another model file, GPU or build as stale.
+
+Measured on an RTX 4090 Laptop GPU (16 GB), 96 GB RAM, Qwen4 35B A3B (`qwen4:latest`, Q4_K_M, 37 GB), llama.cpp b12973, context 32768, tg128 tok/s, mean of 3 runs:
+
+| Settings | tg128, same prompt | tg128, varied prompts | pp512 |
+|---|---|---|---|
+| model defaults (layers fitted by llama-server, 4 drafts) | 27.8 | 20.5 | 672 |
+| same, no drafts | 47.3 | 34.5 | 997 |
+| experts in RAM, no cache | 27.2 | - | 487 |
+| experts in RAM, 9000 MiB cache, no drafts | 77.5 | 55.4 | 707 |
+| experts in RAM, 9000 MiB cache, 2 drafts | 64.0 | - | 556 |
 
 ## Watch it in a browser
 

@@ -91,6 +91,10 @@ type Config struct {
 	// Models fixes the placement of single models: PlaceHere, PlaceSplit,
 	// PlaceWorker, PlaceTensor or PlaceAuto, by model name.
 	Models map[string]string `json:"models,omitempty"`
+
+	// Tuning holds run settings of single models on this machine (drafts,
+	// parallel slots, MoE experts in RAM with a GPU cache), by model name.
+	Tuning map[string]Tuning `json:"tuning,omitempty"`
 }
 
 // Worker is a remote machine that lends its GPU to this Ollama.
@@ -262,6 +266,11 @@ func (c *Config) Validate() error {
 	for m, p := range c.Models {
 		if !ValidPlacement(p) {
 			return fmt.Errorf("model %s: placement must be %s, %s, %s, %s or %s", m, PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor)
+		}
+	}
+	for m, t := range c.Tuning {
+		if err := t.Validate(); err != nil {
+			return fmt.Errorf("model %s: %w", m, err)
 		}
 	}
 	return nil

@@ -226,8 +226,31 @@ Qwen4; off, on for qwen3.5); --think off,high takes those of the list the
 model offers. A model without thinking solves the tasks once. The table
 shows correct answers, thinking and answer tokens, the time to the first
 token of the answer, the whole time and the generation speed; a task may
-use at most --think-max-tokens tokens.`,
+use at most --think-max-tokens tokens.
+
+Tuning: --tune searches how the model runs best on this machine, where the
+policy puts it, and offers to save the winner as the model's profile (see
+'ollama cluster tune'). It measures the model's own settings first, then:
+  drafts   draft_num_predict 0, 1, 2 and 4 for a model with MTP layers or a
+           draft model (--tune-drafts); on a 16 GB laptop GPU every draft
+           count was slower than none, and the default 4 the slowest
+  experts  for a MoE model larger than a GPU with memory of its own: all
+           experts in RAM and a cache of the experts used most on the GPU,
+           40, 55 and 70 % of the GPU memory (--tune-cache), then the best
+           cache with the best draft count; on that laptop Qwen4 35B A3B
+           went from 27.8 to 77.5 tok/s. Not tried where the GPU shares the
+           system memory (DGX Spark, Apple): there is nothing to move
+  slots    with --tune-parallel 1,4 also the parallel slots
+Every variant loads cold and is measured warm with a different prompt each
+time, so a cache of experts cannot replay the last answer. --goal picks
+what counts: tg (generation, default), pp (prompt processing; experts in RAM
+make it slower) or mix. A variant must beat the model's own settings by 3 %
+to be offered. Save without asking with --apply; --yes only answers the
+unload question.`,
 		example: `  ollama cluster bench qwen3.5:122b
+  ollama cluster bench qwen4 --tune
+  ollama cluster bench qwen4 --tune --goal mix --tune-cache 8000,10000 --apply
+  ollama cluster bench --match 'qwen|gpt-oss' --tune --tune-parallel 1 --yes
   ollama cluster bench --all --only here --repeat 1 --yes
   ollama cluster bench --match '^qwen3[.]5' --think all
   ollama cluster bench --match 'gpt-oss|qwen4' --think off,low,high --json > bench.json
@@ -279,6 +302,33 @@ true or false forces or forbids tensor parallelism.`,
   ollama cluster policy model qwen3.8:27b tensor
   ollama cluster policy tensor on
   ollama cluster policy model qwen3.8:27b auto`,
+	},
+	"tune": {
+		group: "machines",
+		long: `Show or set the run settings of single models on this machine (their
+profile). Where a model goes is the policy; how it runs here is its profile:
+  draft      draft_num_predict, the tokens MTP or a draft model guesses ahead;
+             0 turns it off (models from the library often set 4)
+  parallel   parallel slots for this model instead of OLLAMA_NUM_PARALLEL
+  cpu-moe    keep the MoE experts in RAM; with --moe-cache MiB the GPU caches
+             the experts used most. For a MoE model larger than the GPU; it
+             is ignored while the model is split across the worker
+
+The profile wins over the model's own parameters (Modelfile); options in a
+request still win over the profile. It is read at every model load, so a
+loaded model keeps its settings until it is loaded again.
+
+'ollama cluster bench <model> --tune' measures the variants and saves the
+best one with the numbers behind it. A profile measured for another model
+file, GPU or llama.cpp build is shown as stale. Without arguments, tune
+lists all profiles; with a model, it shows its profile or, with flags,
+changes it (a profile changed by hand loses its measurement).`,
+		example: `  ollama cluster tune
+  ollama cluster tune qwen4
+  ollama cluster tune qwen4 --draft 0 --cpu-moe on --moe-cache 9000
+  ollama cluster tune gpt-oss:120b --parallel 1
+  ollama cluster tune qwen4 --draft -1
+  ollama cluster tune qwen4 --clear`,
 	},
 	"policy tensor": {
 		long: `Turn tensor parallelism for all models on or off. When on, every model

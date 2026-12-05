@@ -721,6 +721,12 @@ type Runner struct {
 	NumThread       int   `json:"num_thread,omitempty"`
 	DraftNumPredict int   `json:"draft_num_predict,omitempty"`
 
+	// CPUMoE keeps the MoE expert weights in system memory (llama.cpp
+	// --cpu-moe) and MoECacheMiB of GPU memory caches the experts used most
+	// (--moe-cache-mib). For MoE models larger than the GPU.
+	CPUMoE      bool `json:"cpu_moe,omitempty"`
+	MoECacheMiB int  `json:"moe_cache_mib,omitempty"`
+
 	// ClusterSplit forces (true) or forbids (false) splitting the model
 	// across cluster workers. Unset follows the cluster policy.
 	ClusterSplit *bool `json:"cluster_split,omitempty"`

@@ -46,7 +46,8 @@ locations, ordered from the fastest; Ollama links to the best copy.
 Start with 'ollama cluster init' (checks only), then
 'ollama cluster add <user@host>'. Day to day: 'ollama cluster status',
 'ollama cluster ls', 'ollama cluster ps' and 'ollama cluster doctor'.
-Where models go: 'ollama cluster policy'. 'ollama cl' is short for
+Where models go: 'ollama cluster policy'; how one model runs here:
+'ollama cluster tune'. 'ollama cl' is short for
 'ollama cluster'.
 Every command explains itself: 'ollama cluster <command> help' or
 'ollama cluster help <command>'.`,
@@ -61,6 +62,7 @@ Every command explains itself: 'ollama cluster <command> help' or
 		lsCmd(),
 		psCmd(),
 		policyCmd(),
+		tuneCmd(),
 		doctorCmd(),
 		upgradeCmd(),
 		benchCmd(),

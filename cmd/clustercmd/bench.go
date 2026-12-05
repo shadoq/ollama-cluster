@@ -36,6 +36,7 @@ const (
 	modeSplit  = "split"  // split by the default policy (cluster_split=true)
 	modeWorker = "worker" // the worker first: a rule 'worker' for the model while it runs
 	modeTensor = "tensor" // tensor parallelism across both machines (cluster_tensor=true)
+	modeAuto   = ""       // wherever the policy puts the model (bench --tune)
 )
 
 // benchOrder is the order of the placements in a run and in the table.
@@ -103,8 +104,9 @@ type benchSettings struct {
 
 func benchCmd() *cobra.Command {
 	var s benchSettings
-	var yes, asJSON, all bool
-	var match string
+	var yes, asJSON, all, tune bool
+	var match, tuneDrafts, tuneCaches, tuneParallel string
+	ts := tuneSettings{goal: goalTG}
 	cmd := &cobra.Command{
 		Use:   "bench [<model> | --all | --match <regexp>]",
 		Short: "Measure models (pp512, tg128) on this machine alone, split, on the worker first and tensor parallel",
@@ -135,6 +137,29 @@ func benchCmd() *cobra.Command {
 			}
 			if _, err := parseThinkSpec(s.think); err != nil {
 				return err
+			}
+			if tune {
+				if s.think != "" || s.only != "" || asJSON {
+					return errors.New("--tune measures where the policy puts the model, without --think, --only and --json")
+				}
+				switch ts.goal {
+				case goalTG, goalPP, goalMix:
+				default:
+					return fmt.Errorf("--goal must be %s, %s or %s", goalTG, goalPP, goalMix)
+				}
+				var err error
+				if ts.drafts, err = parseIntList("--tune-drafts", tuneDrafts, 0); err != nil {
+					return err
+				}
+				if ts.caches, err = parseIntList("--tune-cache", tuneCaches, 256); err != nil {
+					return err
+				}
+				if ts.parallel, err = parseIntList("--tune-parallel", tuneParallel, 1); err != nil {
+					return err
+				}
+				ts.yes = yes
+			} else if ts.apply || cmd.Flags().Changed("goal") || tuneDrafts != "" || tuneCaches != "" || tuneParallel != "" {
+				return errors.New("--apply, --goal and --tune-* go with --tune")
 			}
 
 			m, err := detectMain(ctx, cmd)
@@ -184,6 +209,9 @@ func benchCmd() *cobra.Command {
 			defer stop()
 
 			hw := hardwareLabel(ctx, m)
+			if tune {
+				return runTune(ctx, m, models, s, ts, hw)
+			}
 			var results []modelBench
 			for i, model := range models {
 				if len(models) > 1 {
@@ -233,6 +261,12 @@ func benchCmd() *cobra.Command {
 	cmd.Flags().StringVar(&match, "match", "", "benchmark the installed models whose name matches this regular expression")
 	cmd.Flags().StringVar(&s.think, "think", "", "also solve tasks with known answers at these thinking levels: all (the levels each model offers) or a list such as off,on or off,low,high")
 	cmd.Flags().IntVar(&s.thinkMaxTokens, "think-max-tokens", 8192, "the most tokens (thinking and answer) a model may spend on one task")
+	cmd.Flags().BoolVar(&tune, "tune", false, "search the run settings of the model on this machine (drafts, MoE experts in RAM with a GPU cache) and save the best as its profile")
+	cmd.Flags().StringVar(&ts.goal, "goal", goalTG, "--tune: what to optimise: tg (generation), pp (prompt processing) or mix")
+	cmd.Flags().BoolVar(&ts.apply, "apply", false, "--tune: save the best settings without asking")
+	cmd.Flags().StringVar(&tuneDrafts, "tune-drafts", "", "--tune: draft counts to try, e.g. 0,1,2 (default 0,1,2,4)")
+	cmd.Flags().StringVar(&tuneCaches, "tune-cache", "", "--tune: MoE cache sizes in MiB to try, e.g. 6000,9000 (default 40, 55 and 70 % of the GPU memory)")
+	cmd.Flags().StringVar(&tuneParallel, "tune-parallel", "", "--tune: also try these numbers of parallel slots, e.g. 1,4 (default: not tuned)")
 	return cmd
 }
 
@@ -457,6 +491,23 @@ type bencher struct {
 
 	seq  int // makes every pp prompt new, so no cached prefix is reused
 	reps int // words in the pp prompt, adjusted to hit ppTokens
+
+	// extra are options added to every request (tuning variants).
+	extra map[string]any
+	// prompts, when set, replace benchPrompt in the generation test, one
+	// after another, so a cache of the experts used last cannot replay them.
+	prompts []string
+	tgSeq   int
+}
+
+// tgPrompt is the prompt of the next generation test.
+func (b *bencher) tgPrompt() string {
+	if len(b.prompts) == 0 {
+		return benchPrompt
+	}
+	p := b.prompts[b.tgSeq%len(b.prompts)]
+	b.tgSeq++
+	return p
 }
 
 // ppPrompt returns a raw prompt of about ppTokens tokens. It starts with a
@@ -471,6 +522,9 @@ func (b *bencher) ppPrompt() string {
 
 func (b *bencher) options(mode string, predict int) map[string]any {
 	opts := map[string]any{"num_predict": predict, "num_ctx": b.numCtx, "temperature": 0, "seed": 1}
+	for k, v := range b.extra {
+		opts[k] = v
+	}
 	switch mode {
 	case modeHere:
 		opts["cluster_split"] = false
@@ -505,7 +559,7 @@ func (b *bencher) once(ctx context.Context, mode string) benchRun {
 
 	// tg: a short prompt that asks for a long answer
 	var tg api.GenerateResponse
-	req = map[string]any{"model": b.model, "prompt": benchPrompt, "stream": false, "think": false, "keep_alive": "10m", "options": b.options(mode, b.tgTokens)}
+	req = map[string]any{"model": b.model, "prompt": b.tgPrompt(), "stream": false, "think": false, "keep_alive": "10m", "options": b.options(mode, b.tgTokens)}
 	err := b.api.do(ctx, http.MethodPost, "/api/generate", req, &tg)
 	// models with no thinking switch reject think=false
 	if err != nil && strings.Contains(err.Error(), "think") {
@@ -538,7 +592,7 @@ func (b *bencher) once(ctx context.Context, mode string) benchRun {
 			}
 		}
 	}
-	if mode != modeHere && r.remote == 0 {
+	if mode != modeHere && mode != modeAuto && r.remote == 0 {
 		r.err = errors.New("the model loaded on this machine only (worker not usable or busy; see 'ollama cluster status')")
 	} else if mode == modeTensor && !tensor {
 		r.err = errors.New("the model was split by layers, not by tensors (the log of Ollama says why: 'tensor parallelism not possible')")

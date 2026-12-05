@@ -3183,6 +3183,16 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 4.00 + 23.04 + 2.00,
 		},
 		{
+			name: "MoE expert cache counts as GPU memory",
+			lines: []string{
+				"load_tensors:        CUDA0 model buffer size =  1564.24 MiB\n",
+				"load_tensors:    CUDA_Host model buffer size = 18872.81 MiB\n",
+				"impl:      CUDA0 MoE cache size =  8998.48 MiB for 18600.00 MiB of host experts, 0% of the misses on the CPU\n",
+			},
+			wantGPU:   1564.24 + 8998.48,
+			wantTotal: 1564.24 + 18872.81 + 8998.48,
+		},
+		{
 			name: "new b12257 kind: h_nextn",
 			lines: []string{
 				"h_nextn_dev_alloc:       MTL0 h_nextn buffer size =    16.01 MiB\n",
@@ -3508,6 +3518,33 @@ func TestMemoryParsingWriterMemorySizeFullOffload(t *testing.T) {
 				t.Fatalf("MemorySize() = %d/%d, want %d/%d", total, vram, tt.wantProcessTotal, tt.wantProcessVRAM)
 			}
 		})
+	}
+}
+
+// With --cpu-moe every layer counts as offloaded while the MoE experts sit in
+// a pinned host buffer, so the model is not all on the GPU (numbers from Qwen4
+// 35B A3B on a 16 GB laptop GPU, 2026-12-05).
+func TestMemoryParsingWriterMemorySizeExpertsInHostMemory(t *testing.T) {
+	runner := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	for _, line := range []string{
+		"load_tensors: offloaded 42/42 layers to GPU\n",
+		"load_tensors:        CUDA0 model buffer size =  1564.00 MiB\n",
+		"load_tensors:    CUDA_Host model buffer size = 18872.00 MiB\n",
+		"llama_kv_cache:      CUDA0 KV buffer size =   640.00 MiB\n",
+		"impl:      CUDA0 MoE cache size =  9000.00 MiB for 18600.00 MiB of host experts, 0% of the misses on the CPU\n",
+	} {
+		if _, err := w.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total, vram := runner.MemorySize()
+	const mib = 1 << 20
+	if vram != (1564+640+9000)*mib {
+		t.Fatalf("vram = %d MiB, want %d", vram/mib, 1564+640+9000)
+	}
+	if total != (1564+18872+640+9000)*mib {
+		t.Fatalf("total = %d MiB, want the experts in host memory counted too (%d)", total/mib, 1564+18872+640+9000)
 	}
 }
 

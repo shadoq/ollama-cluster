@@ -189,6 +189,9 @@ func printPolicy(c *cluster.Config) {
 		fmt.Println("with the worker filled first. When all slots of the worker hold a model,")
 		fmt.Println("the model loads here as under auto.")
 	}
+	if line := tuningSummary(c); line != "" {
+		fmt.Printf("\nRun settings: %s ('ollama cluster tune')\n", line)
+	}
 	if len(c.Models) == 0 {
 		return
 	}

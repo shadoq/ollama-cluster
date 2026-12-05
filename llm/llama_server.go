@@ -158,6 +158,7 @@ type llamaServerRunner struct {
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+	memHostModel       uint64 // model weight bytes in host buffers that hold weights of offloaded layers (e.g. CUDA_Host with --cpu-moe)
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	status             *StatusWriter
@@ -461,9 +462,17 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendBatchArgs(params, launch.opts, launch.embedding, launch.numParallel)
 
+	moe := moeOffload(launch.opts, launch.gpus)
+	params = appendMoEArgs(params, moe)
+
 	// GPU layer offloading — only pass if user explicitly set it (non-default).
 	// Default behavior: let llama-server auto-detect via -ngl auto.
-	if launch.opts.NumGPU > 0 {
+	if moe.cpu && launch.opts.NumGPU < 0 {
+		// with the experts in system memory the rest of every layer fits;
+		// left to --fit, llama-server would plan as if the experts were on
+		// the GPU and keep layers off it
+		params = append(params, "-ngl", "999")
+	} else if launch.opts.NumGPU > 0 {
 		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
 	} else if launch.opts.NumGPU == 0 {
 		// Explicit 0 means CPU only
@@ -1359,6 +1368,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.memHostModel = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -3011,6 +3021,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	memGPU := s.memGPU
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
+	memHostModel := s.memHostModel
 	totalLayers := s.totalLayers
 	gpuLayers := s.gpuLayers
 	gpuLayerOverflow := s.gpuLayerOverflow
@@ -3031,7 +3042,10 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 				total -= min(memCPUMappedModel, memModelFileBacked-modelSize)
 			}
 		}
-		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
+		// every layer on the GPU: the CPU buffers only mirror the file,
+		// unless weights of those layers sit in host memory, as the MoE
+		// experts do with --cpu-moe
+		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 && memHostModel == 0 {
 			total = vram
 		}
 		return total, vram
@@ -3064,6 +3078,75 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
 
 	return weights + kvCache
+}
+
+// moeOffloadConfig is where the MoE experts of a model go.
+type moeOffloadConfig struct {
+	cpu      bool // experts in system memory (--cpu-moe)
+	cacheMiB int  // GPU cache for the experts in system memory (--moe-cache-mib)
+}
+
+// moeOffload decides the expert placement asked for by opts. Experts in
+// system memory are refused for a model on cluster workers: llama-server
+// would keep the experts of the whole model on this machine and the cache
+// on the first device only, which defeats splitting it.
+func moeOffload(opts api.Options, gpus []ml.DeviceInfo) moeOffloadConfig {
+	if !opts.CPUMoE {
+		return moeOffloadConfig{}
+	}
+	if _, remote := cluster.SplitDevices(gpus); len(remote) > 0 {
+		slog.Warn("cpu_moe ignored: the model is split across cluster workers")
+		return moeOffloadConfig{}
+	}
+	if len(gpus) == 0 || opts.NumGPU == 0 {
+		// CPU only: the experts are in system memory anyway
+		return moeOffloadConfig{}
+	}
+	return moeOffloadConfig{cpu: true, cacheMiB: max(opts.MoECacheMiB, 0)}
+}
+
+func appendMoEArgs(params []string, moe moeOffloadConfig) []string {
+	if !moe.cpu {
+		return params
+	}
+	params = append(params, "--cpu-moe")
+	if moe.cacheMiB > 0 {
+		params = append(params, "--moe-cache-mib", strconv.Itoa(moe.cacheMiB))
+	}
+	return params
+}
+
+// isMoEExpertTensor reports whether a tensor holds MoE expert weights, the
+// ones --cpu-moe keeps in system memory (llm_ffn_exps_cpu_override matches
+// the ffn_*_exps tensors).
+func isMoEExpertTensor(name string) bool {
+	return strings.Contains(name, "_exps.") && strings.Contains(name, "ffn_")
+}
+
+// moeExpertBytes is the size of the MoE expert weights of f.
+func moeExpertBytes(f *gguf.Model) uint64 {
+	var n uint64
+	for _, t := range f.Tensors().Items() {
+		if isMoEExpertTensor(t.Name) {
+			n += uint64(max(t.NumBytes(), 0))
+		}
+	}
+	return n
+}
+
+// PredictServerVRAMWithOptions is PredictServerVRAM for a model launched
+// with opts: with the MoE experts in system memory only the rest of the
+// weights and the expert cache take GPU memory.
+func PredictServerVRAMWithOptions(modelPath string, f *gguf.Model, numCtx int, opts api.Options) uint64 {
+	predicted := PredictServerVRAM(modelPath, f, numCtx)
+	if !opts.CPUMoE || opts.NumGPU == 0 {
+		return predicted
+	}
+	experts := moeExpertBytes(f)
+	if experts == 0 || experts >= predicted {
+		return predicted
+	}
+	return predicted - experts + uint64(max(opts.MoECacheMiB, 0))*bytesPerMiB
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output
@@ -3106,6 +3189,12 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 
 // bufferSizeRegex matches llama-server buffer size lines and captures the
 // component so repeated fit/probe values can be replaced by the final load.
+// moeCacheSizeRegex matches the MoE expert cache that --moe-cache-mib
+// allocates on a GPU:
+//
+//	impl:      CUDA0 MoE cache size =  8998.48 MiB for 18600.00 MiB of host experts, 0% of the misses on the CPU
+var moeCacheSizeRegex = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+MoE cache size\s*=\s*([\d.]+)\s*MiB`)
+
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
@@ -3169,6 +3258,19 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
 			}
+			for _, match := range moeCacheSizeRegex.FindAllSubmatch(b, -1) {
+				if mib, err := strconv.ParseFloat(string(match[3]), 64); err == nil {
+					if w.buffers == nil {
+						w.buffers = make(map[memoryBufferKey]memoryBuffer)
+					}
+					w.buffers[memoryBufferKey{
+						component: string(match[1]),
+						backend:   string(match[2]),
+						kind:      "moe cache",
+					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+					w.updateRunnerMemoryLocked()
+				}
+			}
 			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
 				backendName := string(match[2])
 				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
@@ -3189,7 +3291,7 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, hostModel uint64
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
@@ -3206,6 +3308,12 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 			}
 			if !onGPU && mmapBacked {
 				cpuMappedModel += buffer.bytes
+			}
+			// pinned host copies (CUDA_Host, ROCm_Host) are weights in system
+			// memory, e.g. MoE experts kept off the GPU, even when every layer
+			// counts as offloaded
+			if strings.HasSuffix(key.backend, "_Host") {
+				hostModel += buffer.bytes
 			}
 		}
 		if isGPUBuffer(key.backend) {
@@ -3224,6 +3332,7 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memGPU = gpu
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
+	w.runner.memHostModel = hostModel
 	w.runner.vramByDevice = byDevice
 }
 

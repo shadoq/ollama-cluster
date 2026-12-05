@@ -156,6 +156,11 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 		if err := opts.FromMap(model.Options); err != nil {
 			return api.Options{}, err
 		}
+		// the tuning profile of this machine overrides the model's own
+		// parameters; the request below still overrides the profile
+		if applyTuningProfile(model.ShortName, &opts) {
+			draftNumPredictSet = true
+		}
 	}
 
 	warnDeprecatedOptions(requestOpts)

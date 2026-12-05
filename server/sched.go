@@ -563,6 +563,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	// Keep the existing serial load for llama.cpp non-completion models.
 	if !completion && !req.model.IsMLX() {
 		numParallel = 1
+	} else if completion && !req.model.IsMLX() {
+		numParallel = tunedParallel(req.model.ShortName, numParallel)
 	}
 
 	sessionDuration := envconfig.KeepAlive()
@@ -597,7 +599,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+			predicted := llm.PredictServerVRAMWithOptions(req.model.ModelPath, f, predictedCtx, req.opts)
 			loadGpus, launchOpts = selectModelPlacement(req.model.ShortName, systemInfo, gpus, predicted, s.reclaimableLocked(gpus), placementOptions(req.model.ShortName, f, req.opts))
 			if err := clusterFitError(req.model.ShortName, systemInfo, gpus, loadGpus, predicted, len(s.loaded), launchOpts); err != nil {
 				req.errCh <- err
@@ -859,7 +861,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
 
 	req.opts.NumCtx = newNumCtx
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	predictedVRAM := llm.PredictServerVRAMWithOptions(req.model.ModelPath, f, predictedCtx, req.opts)
 	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
 	newNumBatch = req.opts.NumBatch
@@ -1211,7 +1213,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
 
 func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	predictedVRAM := llm.PredictServerVRAMWithOptions(req.model.ModelPath, f, predictedCtx, req.opts)
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 
 	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
@@ -1275,7 +1277,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts 
 	modelSize := modelFileSize(req.model.modelPaths()...)
 	loadedMmapSize := s.loadedMmapModelSizeLocked()
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+	predictedVRAM := llm.PredictServerVRAMWithOptions(req.model.ModelPath, f, predictedCtx, req.opts)
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
 	placementGpus := gpusForPlacement(gpus, launchOpts)
 
@@ -1516,6 +1518,14 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	if optsNew.NumGPU < 0 {
 		optsExisting.NumGPU = -1
 		optsNew.NumGPU = -1
+	}
+
+	// the tuning profile gave the model another number of parallel slots
+	if loaded := runner.model.Load(); loaded != nil && !loaded.IsMLX() && runner.numParallel > 0 &&
+		req.model.CheckCapabilities(model.CapabilityCompletion) == nil {
+		if want := tunedParallel(req.model.ShortName, runner.numParallel); want != runner.numParallel {
+			return "the tuning profile changed the parallel slots"
+		}
 	}
 
 	if req.model.ModelPath != "" && resolveContextShift(req.shift, req.model) && !runner.contextShift {
