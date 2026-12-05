@@ -71,7 +71,7 @@ sudo iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.
 | `ollama cluster tune [<model>]` | shows or sets how one model runs on this machine: drafts, parallel slots, MoE experts in RAM with a GPU cache ([How one model runs here](#how-one-model-runs-here)) |
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |
 | `ollama cluster mv <model>... <location\|store>` | moves the files of rarely used models to another location and leaves links, so they free the fast disk and keep working; `store` brings them back ([Move models to another disk](#move-models-to-another-disk)) |
-| `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--all` or `--match <regexp>` measure many installed models one after another and end with a summary; `--think all` (or `--think off,low,high`) also has each model solve six tasks with known answers at every thinking level it offers and reports correct answers, thinking tokens and time to the answer; `--tune` searches the best run settings of the model here and saves them as its profile |
+| `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--all` or `--match <regexp>` measure many installed models one after another and end with a summary; `--think all` (or `--think off,low,high`) also has each model solve six tasks with known answers at every thinking level it offers and reports correct answers, thinking tokens and time to the answer; `--tune` searches the best placement and run settings of the model and saves them as its rule and profile |
 | `ollama cluster upgrade [--image ...]` | after an update: recreates Ollama when its image tag points to a newer build and brings the workers to the same image; other settings (also the context limit) stay as they are |
 | `ollama cluster remove` | removes the worker, takes it out of the configuration and recreates the Ollama container exactly as it was before `add` |
 
@@ -127,10 +127,11 @@ A profile wins over the model's own parameters (Modelfile) and loses to the opti
 
 `ollama cluster bench <model> --tune` finds the profile. Every variant loads cold and is measured warm, with a different prompt in every generation run so a cache of experts cannot replay the last answer (with one prompt repeated the result was 40 % too good). It measures:
 
-1. the model's own settings;
-2. for a model with MTP layers or a draft model: `draft_num_predict` 0, 1, 2 and 4 (`--tune-drafts`);
-3. for a MoE model larger than a GPU with memory of its own: experts in RAM with caches of 40, 55 and 70 % of the GPU memory (`--tune-cache`), without drafts, then the best cache with the best draft count. Not tried on a GPU that shares the system memory (DGX Spark, Apple): there is nothing to move;
-4. with `--tune-parallel 1,4`: those slot counts.
+1. the model's own settings, where the policy and the rules put it;
+2. with a worker: this machine alone, split by layers and tensor parallel (`--tune-places here,split,tensor,worker`, `none` keeps the policy); this machine alone is not tried for a model that does not fit here. The placement the model's own settings ran in is not measured twice; the next steps run in the fastest one, and when a placement wins it is saved as the model's rule (`policy model <name> tensor`), next to the profile;
+3. for a model with MTP layers or a draft model: `draft_num_predict` 0, 1, 2 and 4 (`--tune-drafts`);
+4. for a MoE model larger than a GPU with memory of its own, running on this machine alone: experts in RAM with caches of 40, 55 and 70 % of the GPU memory (`--tune-cache`), without drafts, then the best cache with the best draft count. Not tried on a GPU that shares the system memory (DGX Spark, Apple): there is nothing to move;
+5. with `--tune-parallel 1,4`: those slot counts.
 
 `--goal tg` (default) picks the fastest generation, `pp` the fastest prompt processing, `mix` the geometric mean. A variant has to beat the model's own settings by 3 %. It is saved after a question or with `--apply`, together with the numbers, the model digest, the GPU and the llama.cpp build; `ollama cluster tune` shows a profile measured for another model file, GPU or build as stale.
 

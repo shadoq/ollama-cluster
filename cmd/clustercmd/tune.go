@@ -113,7 +113,16 @@ func tuneCmd() *cobra.Command {
 
 // printTuning prints one profile and why it may be stale.
 func printTuning(model string, t cluster.Tuning, stale []string) {
-	fmt.Printf("%s: %s\n", model, t)
+	if r := t.Tuned; r != nil && r.Place != "" {
+		if t.Empty() {
+			fmt.Printf("%s: %s, model's own settings\n", model, placeText(r.Place))
+		} else {
+			fmt.Printf("%s: %s, %s\n", model, placeText(r.Place), t)
+		}
+		fmt.Printf("  placement saved as the rule 'ollama cluster policy model %s %s'\n", model, r.Place)
+	} else {
+		fmt.Printf("%s: %s\n", model, t)
+	}
 	if r := t.Tuned; r != nil {
 		line := fmt.Sprintf("  measured %s", r.At.Local().Format("2006-01-02 15:04"))
 		if r.GPU != "" {

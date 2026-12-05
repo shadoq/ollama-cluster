@@ -55,6 +55,7 @@ type benchRun struct {
 	local    uint64
 	remote   uint64
 	context  int
+	tensor   bool // the model ran with tensor parallelism
 }
 
 // add merges one more measurement of the same placement.
@@ -105,7 +106,7 @@ type benchSettings struct {
 func benchCmd() *cobra.Command {
 	var s benchSettings
 	var yes, asJSON, all, tune bool
-	var match, tuneDrafts, tuneCaches, tuneParallel string
+	var match, tuneDrafts, tuneCaches, tuneParallel, tunePlacesFlag string
 	ts := tuneSettings{goal: goalTG}
 	cmd := &cobra.Command{
 		Use:   "bench [<model> | --all | --match <regexp>]",
@@ -140,7 +141,7 @@ func benchCmd() *cobra.Command {
 			}
 			if tune {
 				if s.think != "" || s.only != "" || asJSON {
-					return errors.New("--tune measures where the policy puts the model, without --think, --only and --json")
+					return errors.New("--tune goes without --think, --only and --json (--tune-places chooses the placements)")
 				}
 				switch ts.goal {
 				case goalTG, goalPP, goalMix:
@@ -157,8 +158,14 @@ func benchCmd() *cobra.Command {
 				if ts.parallel, err = parseIntList("--tune-parallel", tuneParallel, 1); err != nil {
 					return err
 				}
+				if tunePlacesFlag != "" && tunePlacesFlag != "none" {
+					if ts.places, err = benchModes(tunePlacesFlag); err != nil {
+						return fmt.Errorf("--tune-places: %w", err)
+					}
+				}
+				ts.noPlaces = tunePlacesFlag == "none"
 				ts.yes = yes
-			} else if ts.apply || cmd.Flags().Changed("goal") || tuneDrafts != "" || tuneCaches != "" || tuneParallel != "" {
+			} else if ts.apply || cmd.Flags().Changed("goal") || tuneDrafts != "" || tuneCaches != "" || tuneParallel != "" || tunePlacesFlag != "" {
 				return errors.New("--apply, --goal and --tune-* go with --tune")
 			}
 
@@ -266,6 +273,7 @@ func benchCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&ts.apply, "apply", false, "--tune: save the best settings without asking")
 	cmd.Flags().StringVar(&tuneDrafts, "tune-drafts", "", "--tune: draft counts to try, e.g. 0,1,2 (default 0,1,2,4)")
 	cmd.Flags().StringVar(&tuneCaches, "tune-cache", "", "--tune: MoE cache sizes in MiB to try, e.g. 6000,9000 (default 40, 55 and 70 % of the GPU memory)")
+	cmd.Flags().StringVar(&tunePlacesFlag, "tune-places", "", "--tune with a worker: placements to try, e.g. here,tensor or none (default here,split,tensor; worker also possible); the best is saved as the model's rule")
 	cmd.Flags().StringVar(&tuneParallel, "tune-parallel", "", "--tune: also try these numbers of parallel slots, e.g. 1,4 (default: not tuned)")
 	return cmd
 }
@@ -334,25 +342,9 @@ func benchModel(ctx context.Context, m *mainOllama, model string, s benchSetting
 	// a model larger than this machine never runs here alone: on a
 	// shared-memory GPU the attempt would starve the whole machine
 	if modes[0] == modeHere && res.size > 0 {
-		if st, err := m.api.status(ctx); err == nil {
-			// free memory once the loaded models are unloaded
-			var free uint64
-			for _, d := range st.Devices {
-				if !d.Remote {
-					free += d.FreeMemory
-				}
-			}
-			for _, l := range st.Loaded {
-				for _, d := range l.Devices {
-					if !d.Remote {
-						free += d.Size
-					}
-				}
-			}
-			if free > 0 && res.size > free*9/10 {
-				fmt.Fprintf(progress, "- this machine alone: skipped, %s does not fit in the %s this machine can free\n", humanBytes(res.size), humanBytes(free))
-				modes = modes[1:]
-			}
+		if free := freeHere(ctx, m.api); !fitsHere(res.size, free) {
+			fmt.Fprintf(progress, "- this machine alone: skipped, %s does not fit in the %s this machine can free\n", humanBytes(res.size), humanBytes(free))
+			modes = modes[1:]
 		}
 	}
 
@@ -454,6 +446,35 @@ func unload(ctx context.Context, a *apiClient, model string) {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// freeHere is the memory of this machine free once the loaded models are
+// unloaded; 0 when Ollama does not say.
+func freeHere(ctx context.Context, a *apiClient) uint64 {
+	st, err := a.status(ctx)
+	if err != nil {
+		return 0
+	}
+	var free uint64
+	for _, d := range st.Devices {
+		if !d.Remote {
+			free += d.FreeMemory
+		}
+	}
+	for _, l := range st.Loaded {
+		for _, d := range l.Devices {
+			if !d.Remote {
+				free += d.Size
+			}
+		}
+	}
+	return free
+}
+
+// fitsHere reports whether a model of size can run on this machine alone;
+// true when the free memory is unknown.
+func fitsHere(size, free uint64) bool {
+	return free == 0 || size <= free*9/10
 }
 
 // benchModes parses --only.
@@ -592,6 +613,7 @@ func (b *bencher) once(ctx context.Context, mode string) benchRun {
 			}
 		}
 	}
+	r.tensor = tensor
 	if mode != modeHere && mode != modeAuto && r.remote == 0 {
 		r.err = errors.New("the model loaded on this machine only (worker not usable or busy; see 'ollama cluster status')")
 	} else if mode == modeTensor && !tensor {

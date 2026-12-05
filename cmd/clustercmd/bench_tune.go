@@ -51,14 +51,17 @@ type tuneSettings struct {
 	goal     string
 	apply    bool
 	yes      bool
-	drafts   []int // draft_num_predict values to try; nil: 0, 1, 2, 4
-	caches   []int // MoE cache sizes in MiB; nil: shares of the GPU memory
-	parallel []int // parallel slots to try; nil: not tuned
+	drafts   []int    // draft_num_predict values to try; nil: 0, 1, 2, 4
+	caches   []int    // MoE cache sizes in MiB; nil: shares of the GPU memory
+	parallel []int    // parallel slots to try; nil: not tuned
+	places   []string // placements to try (here, split, tensor, worker); nil: here, split and tensor when a worker is set up
+	noPlaces bool     // --tune-places none: keep the placement the policy gives
 }
 
 // tuneVariant is one configuration a tuning run measures.
 type tuneVariant struct {
-	draftSet bool // false: the model's own draft_num_predict
+	place    string // modeHere, modeSplit, modeTensor, modeWorker; "" (modeAuto): where the policy and the rules put it
+	draftSet bool   // false: the model's own draft_num_predict
 	draft    int
 	cpuMoE   bool
 	cacheMiB int
@@ -66,6 +69,21 @@ type tuneVariant struct {
 }
 
 func (v tuneVariant) base() bool { return v == tuneVariant{} }
+
+// placeText names a placement in the table of a tuning run.
+func placeText(place string) string {
+	switch place {
+	case modeHere:
+		return "this machine"
+	case modeSplit:
+		return "split by layers"
+	case modeTensor:
+		return "tensor parallel"
+	case modeWorker:
+		return "worker first"
+	}
+	return place
+}
 
 func (v tuneVariant) tuning() cluster.Tuning {
 	t := cluster.Tuning{Parallel: v.parallel, CPUMoE: v.cpuMoE, MoECacheMiB: v.cacheMiB}
@@ -81,7 +99,14 @@ func (v tuneVariant) String() string {
 	if v.base() {
 		return "model defaults"
 	}
-	return v.tuning().String()
+	t := v.tuning()
+	if v.place == "" {
+		return t.String()
+	}
+	if t.Empty() {
+		return placeText(v.place)
+	}
+	return placeText(v.place) + ", " + t.String()
 }
 
 // options are the request options that select the variant. The profile of
@@ -110,7 +135,28 @@ type tuneRun struct {
 	pp, tg  float64 // means of the warm runs
 	ppAll   []float64
 	tgAll   []float64
-	vram    uint64
+	vram    uint64 // memory of the model on this machine
+	remote  uint64 // memory of the model on the worker
+	tensor  bool   // it ran with tensor parallelism
+}
+
+// ranAt is the placement the run ended up in.
+func (r tuneRun) ranAt() string {
+	switch {
+	case r.remote == 0:
+		return modeHere
+	case r.tensor:
+		return modeTensor
+	case r.vram == 0:
+		return modeWorker
+	}
+	return modeSplit
+}
+
+// runsHere reports whether a variant with placement place keeps the model on
+// this machine, given where the model's own settings ran (base).
+func runsHere(place, base string) bool {
+	return place == modeHere || (place == modeAuto && base == modeHere)
 }
 
 func (r tuneRun) score(goal string) float64 {
@@ -132,7 +178,73 @@ type tuneModelInfo struct {
 	moe          bool
 	gpuTotal     uint64 // GPU memory of this machine
 	gpuName      string
-	shared       bool // the GPU shares the system memory (DGX Spark, Apple, iGPU)
+	shared       bool     // the GPU shares the system memory (DGX Spark, Apple, iGPU)
+	places       []string // placements to measure; empty without a worker
+}
+
+// tunePlaces are the placements a tuning run measures: those asked for, else
+// this machine, split by layers and tensor parallel. None without a worker;
+// this machine alone not for a model that does not fit here: on a GPU that
+// shares the system memory the attempt would starve the whole machine.
+func tunePlaces(asked []string, workers bool, fits bool) []string {
+	if !workers {
+		return nil
+	}
+	places := asked
+	if len(places) == 0 {
+		places = []string{modeHere, modeSplit, modeTensor}
+	}
+	if !fits {
+		places = slices.DeleteFunc(slices.Clone(places), func(p string) bool { return p == modeHere })
+	}
+	return places
+}
+
+// setRule gives model the placement rule place until restore is called,
+// which puts back the rule it had.
+func setRule(ctx context.Context, m *mainOllama, model, place string) (restore func(), err error) {
+	cfg := m.config()
+	key, prev, had := ruleOf(cfg, model)
+	rules := make(map[string]string, len(cfg.Models)+1)
+	for k, v := range cfg.Models {
+		if k != key {
+			rules[k] = v
+		}
+	}
+	rules[key] = place
+	cfg.Models = rules
+	if err := m.api.saveConfig(ctx, cfg); err != nil {
+		return nil, fmt.Errorf("setting the placement rule %s for the run: %w", place, err)
+	}
+	m.status.Config = *cfg
+	return func() {
+		cfg := m.config()
+		rules := make(map[string]string, len(cfg.Models))
+		for k, v := range cfg.Models {
+			if k != key {
+				rules[k] = v
+			}
+		}
+		if had {
+			rules[key] = prev
+		}
+		cfg.Models = rules
+		if err := m.api.saveConfig(context.WithoutCancel(ctx), cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not restore the placement rule of %s: %v\n", model, err)
+			return
+		}
+		m.status.Config = *cfg
+	}, nil
+}
+
+// ruleOf finds the placement rule of model, under "name" or "name:latest".
+func ruleOf(cfg *cluster.Config, model string) (key, place string, ok bool) {
+	for _, k := range []string{model, strings.TrimSuffix(model, ":latest"), model + ":latest"} {
+		if p, ok := cfg.Models[k]; ok {
+			return k, p, true
+		}
+	}
+	return model, "", false
 }
 
 func tuneInfo(ctx context.Context, m *mainOllama, model string) (tuneModelInfo, error) {
@@ -259,6 +371,12 @@ func tuneModel(ctx context.Context, m *mainOllama, model string, s benchSettings
 		res.err = err
 		return res
 	}
+	if !ts.noPlaces {
+		info.places = tunePlaces(ts.places, len(m.status.Config.ActiveWorkers()) > 0, fitsHere(info.size, freeHere(ctx, m.api)))
+	}
+	if len(ts.places) > 0 && len(info.places) == 0 {
+		fmt.Fprintf(progress, "- placements: not tried, no worker is set up\n")
+	}
 	res.info = info
 
 	// lift the profile: the base run measures the model's own settings
@@ -305,19 +423,27 @@ func tuneModel(ctx context.Context, m *mainOllama, model string, s benchSettings
 			}
 			defer func() { _ = setProfile(context.WithoutCancel(ctx), cluster.Tuning{}) }()
 		}
+		if v.place == modeWorker {
+			restore, err := setRule(ctx, m, model, cluster.PlaceWorker)
+			if err != nil {
+				run.err = err
+				return run
+			}
+			defer restore()
+		}
 		fmt.Fprintf(progress, "- %s ...\n", v)
 		b.extra = v.options()
 		unload(ctx, m.api, model)
-		cold := b.once(ctx, modeAuto)
+		cold := b.once(ctx, v.place)
 		if cold.err != nil {
 			run.err = cold.err
 			fmt.Fprintf(progress, "  %s\n", firstLine(cold.err.Error()))
 			return run
 		}
 		run.load = cold.load
-		run.vram = cold.local
+		run.vram, run.remote, run.tensor = cold.local, cold.remote, cold.tensor
 		for range s.repeat {
-			one := b.once(ctx, modeAuto)
+			one := b.once(ctx, v.place)
 			if one.err != nil {
 				run.err = one.err
 				fmt.Fprintf(progress, "  %s\n", firstLine(one.err.Error()))
@@ -358,37 +484,69 @@ func tuneModel(ctx context.Context, m *mainOllama, model string, s benchSettings
 		return best
 	}
 
-	// 1. the model's own settings
-	if base := add(tuneVariant{}); base.err != nil {
-		if !info.moeWorthTrying() {
-			res.err = fmt.Errorf("the model does not run with its own settings: %w", base.err)
-			return res
-		}
+	// 1. the model's own settings, where the policy and the rules put it
+	base := add(tuneVariant{})
+	if base.err != nil && !info.moeWorthTrying() && len(info.places) == 0 {
+		res.err = fmt.Errorf("the model does not run with its own settings: %w", base.err)
+		return res
+	}
+	baseAt := ""
+	if base.err == nil {
+		baseAt = base.ranAt()
 	}
 
-	// 2. drafts where the model is placed by default
-	var bestDraft tuneVariant // the draft fields of the best variant without experts in RAM
+	// 2. the placement: this machine, split by layers, tensor parallel, the
+	// worker; the one the model's own settings ran in is not measured again
+	place := modeAuto
+	if len(info.places) > 0 {
+		for _, p := range info.places {
+			if p == baseAt || ctx.Err() != nil {
+				continue
+			}
+			add(tuneVariant{place: p})
+		}
+		if ctx.Err() != nil {
+			return res
+		}
+		if b := bestOf(nil); b != nil {
+			place = b.variant.place
+		}
+		if place != modeAuto {
+			fmt.Fprintf(progress, "- the next variants run as %s\n", placeText(place))
+		}
+	}
+	at := func(v tuneVariant) tuneVariant {
+		v.place = place
+		return v
+	}
+
+	// 3. drafts in that placement
+	bestDraft := at(tuneVariant{}) // the draft fields of the best variant without experts in RAM
 	if info.draft {
 		for _, d := range info.drafts(ts) {
 			if ctx.Err() != nil {
 				return res
 			}
-			add(withDraft(d))
+			add(at(withDraft(d)))
 		}
-		if b := bestOf(func(r tuneRun) bool { return !r.variant.cpuMoE && r.variant.parallel == 0 }); b != nil {
-			bestDraft = tuneVariant{draftSet: b.variant.draftSet, draft: b.variant.draft}
+		if b := bestOf(func(r tuneRun) bool { return !r.variant.cpuMoE && r.variant.parallel == 0 && r.variant.place == place }); b != nil {
+			bestDraft = at(tuneVariant{draftSet: b.variant.draftSet, draft: b.variant.draft})
 		}
 	}
 
-	// 3. experts in system memory with a GPU cache; drafts check guesses
+	// 4. experts in system memory with a GPU cache; drafts check guesses
 	// with experts that may sit in system memory, so the caches are tried
-	// without drafts first, then the best cache with the best draft count
-	if info.moeWorthTrying() {
+	// without drafts first, then the best cache with the best draft count.
+	// llama-server ignores --cpu-moe for a model split across the worker.
+	local := len(m.status.Config.ActiveWorkers()) == 0 || runsHere(place, baseAt)
+	if info.moeWorthTrying() && !local {
+		fmt.Fprintf(progress, "- experts in RAM: not tried, the model runs across the worker\n")
+	} else if info.moeWorthTrying() {
 		for _, mib := range info.cacheSizes(ts) {
 			if ctx.Err() != nil {
 				return res
 			}
-			v := tuneVariant{cpuMoE: true, cacheMiB: mib}
+			v := at(tuneVariant{cpuMoE: true, cacheMiB: mib})
 			if info.draft {
 				v.draftSet = true // no drafts
 			}
@@ -407,7 +565,7 @@ func tuneModel(ctx context.Context, m *mainOllama, model string, s benchSettings
 		fmt.Fprintf(progress, "- experts in RAM: not tried, the model fits on the GPU\n")
 	}
 
-	// 4. parallel slots, with the best settings so far
+	// 5. parallel slots, with the best settings so far
 	if len(ts.parallel) > 0 {
 		if b := bestOf(nil); b != nil {
 			for _, p := range ts.parallel {
@@ -448,14 +606,20 @@ func cloneTuning(in map[string]cluster.Tuning) map[string]cluster.Tuning {
 // printTune prints the variants of a tuning run and the choice.
 func printTune(w io.Writer, res tuneResult, goal string, ppTokens, tgTokens int) {
 	base := res.base()
+	label := func(r tuneRun) string {
+		if r.variant.base() && r.err == nil && len(res.info.places) > 0 {
+			return fmt.Sprintf("%s (%s)", r.variant, placeText(r.ranAt()))
+		}
+		return r.variant.String()
+	}
 	width := 0
 	for _, r := range res.runs {
-		width = max(width, len(r.variant.String()))
+		width = max(width, len(label(r)))
 	}
-	fmt.Fprintf(w, "%-*s %8s %10s %10s %9s %8s\n", width, "", "load", fmt.Sprintf("pp%d", ppTokens), fmt.Sprintf("tg%d", tgTokens), "vs model", "GPU")
+	fmt.Fprintf(w, "%-*s %8s %10s %10s %9s  %s\n", width, "", "load", fmt.Sprintf("pp%d", ppTokens), fmt.Sprintf("tg%d", tgTokens), "vs model", "memory")
 	for _, r := range res.runs {
 		if r.err != nil {
-			fmt.Fprintf(w, "%-*s %s\n", width, r.variant, firstLine(r.err.Error()))
+			fmt.Fprintf(w, "%-*s %s\n", width, label(r), firstLine(r.err.Error()))
 			continue
 		}
 		vs := "-"
@@ -466,7 +630,11 @@ func printTune(w io.Writer, res tuneResult, goal string, ppTokens, tgTokens int)
 		if res.best != nil && r.variant == res.best.variant {
 			mark = "  <- best"
 		}
-		fmt.Fprintf(w, "%-*s %8s %10.1f %10.1f %9s %8s%s\n", width, r.variant, humanDuration(r.load), r.pp, r.tg, vs, humanBytes(r.vram), mark)
+		mem := humanBytes(r.vram)
+		if r.remote > 0 {
+			mem += " + " + humanBytes(r.remote) + " worker"
+		}
+		fmt.Fprintf(w, "%-*s %8s %10.1f %10.1f %9s  %s%s\n", width, label(r), humanDuration(r.load), r.pp, r.tg, vs, mem, mark)
 	}
 	fmt.Fprintf(w, "tok/s, mean of the warm runs; generation with a different prompt in every run; goal %s\n", goalText(goal))
 	switch {
@@ -505,6 +673,7 @@ func tuneProfile(res tuneResult, m *mainOllama, goal string) cluster.Tuning {
 	if base := res.base(); base != nil {
 		rec.BaseTG, rec.BasePP = round1(base.tg), round1(base.pp)
 	}
+	rec.Place = res.best.variant.place
 	t.Tuned = rec
 	return t
 }
@@ -520,6 +689,17 @@ func saveTune(ctx context.Context, m *mainOllama, res *tuneResult, goal string) 
 		cfg.SetTuning(res.model, cluster.Tuning{})
 	} else {
 		cfg.SetTuning(res.model, tuneProfile(*res, m, goal))
+		if p := res.best.variant.place; p != modeAuto {
+			key, _, _ := ruleOf(cfg, res.model)
+			rules := make(map[string]string, len(cfg.Models)+1)
+			for k, v := range cfg.Models {
+				if k != key {
+					rules[k] = v
+				}
+			}
+			rules[key] = p
+			cfg.Models = rules
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return err

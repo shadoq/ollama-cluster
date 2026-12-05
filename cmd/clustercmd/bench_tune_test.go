@@ -81,3 +81,54 @@ func TestParseIntList(t *testing.T) {
 		t.Fatalf("empty = %v, %v", got, err)
 	}
 }
+
+func TestTunePlaces(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		asked   []string
+		workers bool
+		fits    bool
+		want    []string
+	}{
+		{"no worker", nil, false, true, nil},
+		{"default", nil, true, true, []string{modeHere, modeSplit, modeTensor}},
+		{"too large for this machine", nil, true, false, []string{modeSplit, modeTensor}},
+		{"asked", []string{modeTensor, modeWorker}, true, true, []string{modeTensor, modeWorker}},
+		{"asked here but too large", []string{modeHere, modeTensor}, true, false, []string{modeTensor}},
+	} {
+		if got := tunePlaces(tt.asked, tt.workers, tt.fits); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestTuneRunRanAt(t *testing.T) {
+	for _, tt := range []struct {
+		r    tuneRun
+		want string
+	}{
+		{tuneRun{vram: 10}, modeHere},
+		{tuneRun{vram: 10, remote: 10}, modeSplit},
+		{tuneRun{vram: 10, remote: 10, tensor: true}, modeTensor},
+		{tuneRun{remote: 10}, modeWorker},
+	} {
+		if got := tt.r.ranAt(); got != tt.want {
+			t.Errorf("%+v: %s, want %s", tt.r, got, tt.want)
+		}
+	}
+	if !runsHere(modeHere, modeTensor) || !runsHere(modeAuto, modeHere) || runsHere(modeAuto, modeTensor) || runsHere(modeSplit, modeHere) {
+		t.Error("runsHere")
+	}
+}
+
+func TestTuneVariantStringWithPlace(t *testing.T) {
+	if s := (tuneVariant{place: modeTensor}).String(); s != "tensor parallel" {
+		t.Errorf("place only = %q", s)
+	}
+	if s := (tuneVariant{place: modeTensor, draftSet: true}).String(); s != "tensor parallel, draft 0" {
+		t.Errorf("place and draft = %q", s)
+	}
+	if (tuneVariant{place: modeHere}).base() {
+		t.Error("a placement variant is not the base")
+	}
+}

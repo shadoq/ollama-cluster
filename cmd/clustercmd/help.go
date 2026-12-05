@@ -228,13 +228,19 @@ shows correct answers, thinking and answer tokens, the time to the first
 token of the answer, the whole time and the generation speed; a task may
 use at most --think-max-tokens tokens.
 
-Tuning: --tune searches how the model runs best on this machine, where the
-policy puts it, and offers to save the winner as the model's profile (see
-'ollama cluster tune'). It measures the model's own settings first, then:
+Tuning: --tune searches how and where the model runs best and offers to
+save the winner as the model's profile (see 'ollama cluster tune') and, when
+the placement won, as its rule ('ollama cluster policy model'). It measures
+the model's own settings first, where the policy puts it, then:
+  place    with a worker: this machine alone, split by layers and tensor
+           parallel (--tune-places, also worker; none keeps the policy);
+           this machine alone not for a model that does not fit here. The
+           next steps run in the fastest placement
   drafts   draft_num_predict 0, 1, 2 and 4 for a model with MTP layers or a
            draft model (--tune-drafts); on a 16 GB laptop GPU every draft
            count was slower than none, and the default 4 the slowest
-  experts  for a MoE model larger than a GPU with memory of its own: all
+  experts  for a MoE model larger than a GPU with memory of its own, on
+           this machine alone: all
            experts in RAM and a cache of the experts used most on the GPU,
            40, 55 and 70 % of the GPU memory (--tune-cache), then the best
            cache with the best draft count; on that laptop Qwen4 35B A3B
@@ -251,6 +257,7 @@ unload question.`,
   ollama cluster bench qwen4 --tune
   ollama cluster bench qwen4 --tune --goal mix --tune-cache 8000,10000 --apply
   ollama cluster bench --match 'qwen|gpt-oss' --tune --tune-parallel 1 --yes
+  ollama cluster bench qwen3.5:122b --tune --tune-places split,tensor,worker
   ollama cluster bench --all --only here --repeat 1 --yes
   ollama cluster bench --match '^qwen3[.]5' --think all
   ollama cluster bench --match 'gpt-oss|qwen4' --think off,low,high --json > bench.json

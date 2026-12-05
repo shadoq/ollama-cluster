@@ -43,16 +43,20 @@ type Tuning struct {
 // measured for another model file, GPU or llama.cpp build is stale: it still
 // applies, but `ollama cluster tune` says so.
 type TuneRecord struct {
-	Digest   string    `json:"digest,omitempty"`    // model manifest digest
-	GPU      string    `json:"gpu,omitempty"`       // GPUs of this machine, e.g. "NVIDIA GeForce RTX 4090 Laptop GPU 16.0 GiB"
-	Version  string    `json:"version,omitempty"`   // Ollama version that measured it
-	LlamaCpp string    `json:"llama_cpp,omitempty"` // llama.cpp build
-	Goal     string    `json:"goal,omitempty"`      // what the choice optimised: tg, pp or mix
-	TG       float64   `json:"tg,omitempty"`        // generation tok/s with the profile
-	PP       float64   `json:"pp,omitempty"`        // prompt processing tok/s with the profile
-	BaseTG   float64   `json:"base_tg,omitempty"`   // generation tok/s with the model's own settings
-	BasePP   float64   `json:"base_pp,omitempty"`   // prompt processing tok/s with the model's own settings
-	At       time.Time `json:"at,omitzero"`
+	Digest   string  `json:"digest,omitempty"`    // model manifest digest
+	GPU      string  `json:"gpu,omitempty"`       // GPUs of this machine, e.g. "NVIDIA GeForce RTX 4090 Laptop GPU 16.0 GiB"
+	Version  string  `json:"version,omitempty"`   // Ollama version that measured it
+	LlamaCpp string  `json:"llama_cpp,omitempty"` // llama.cpp build
+	Goal     string  `json:"goal,omitempty"`      // what the choice optimised: tg, pp or mix
+	TG       float64 `json:"tg,omitempty"`        // generation tok/s with the profile
+	PP       float64 `json:"pp,omitempty"`        // prompt processing tok/s with the profile
+	BaseTG   float64 `json:"base_tg,omitempty"`   // generation tok/s with the model's own settings
+	BasePP   float64 `json:"base_pp,omitempty"`   // prompt processing tok/s with the model's own settings
+	// Place is the placement the measurement chose (here, split, tensor or
+	// worker), stored as the model's rule in models; empty: the placement
+	// the policy and the rules gave the model was best.
+	Place string    `json:"place,omitempty"`
+	At    time.Time `json:"at,omitzero"`
 }
 
 // Empty reports whether the profile changes nothing.
@@ -129,10 +133,13 @@ func (c *Config) TuningKey(model string) string {
 	return model
 }
 
-// SetTuning stores the profile of model; an empty profile removes it.
+// SetTuning stores the profile of model; an empty profile without a
+// measurement removes it. A measured profile that changes no setting is kept
+// for its record: the measurement chose only the placement, or confirmed the
+// model's own settings.
 func (c *Config) SetTuning(model string, t Tuning) {
 	key := c.TuningKey(model)
-	if t.Empty() {
+	if t.Empty() && t.Tuned == nil {
 		delete(c.Tuning, key)
 		if len(c.Tuning) == 0 {
 			c.Tuning = nil

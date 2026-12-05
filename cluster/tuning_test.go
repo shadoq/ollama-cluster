@@ -110,3 +110,16 @@ func TestTuningString(t *testing.T) {
 		}
 	}
 }
+
+func TestSetTuningKeepsMeasuredRecord(t *testing.T) {
+	// a measurement that chose only the placement keeps its record
+	c := &Config{}
+	c.SetTuning("big", Tuning{Tuned: &TuneRecord{Place: "tensor", TG: 20}})
+	if got, ok := c.TuningFor("big"); !ok || got.Tuned == nil || got.Tuned.Place != "tensor" {
+		t.Fatalf("record lost: %+v", c.Tuning)
+	}
+	c.SetTuning("big", Tuning{})
+	if c.Tuning != nil {
+		t.Fatalf("cleared profile kept: %+v", c.Tuning)
+	}
+}
