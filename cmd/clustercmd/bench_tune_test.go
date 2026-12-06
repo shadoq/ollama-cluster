@@ -114,12 +114,14 @@ func TestTuneRunRanAt(t *testing.T) {
 		{tuneRun{vram: 10, remote: 10}, modeSplit},
 		{tuneRun{vram: 10, remote: 10, tensor: true}, modeTensor},
 		{tuneRun{remote: 10}, modeWorker},
+		{tuneRun{}, modeAuto},
+		{tuneRun{tensor: true}, modeAuto},
 	} {
 		if got := tt.r.ranAt(); got != tt.want {
 			t.Errorf("%+v: %s, want %s", tt.r, got, tt.want)
 		}
 	}
-	if !runsHere(modeHere, modeTensor) || !runsHere(modeAuto, modeHere) || runsHere(modeAuto, modeTensor) || runsHere(modeSplit, modeHere) {
+	if !runsHere(modeHere, modeTensor) || !runsHere(modeAuto, modeHere) || runsHere(modeAuto, modeTensor) || runsHere(modeSplit, modeHere) || runsHere(modeAuto, modeAuto) {
 		t.Error("runsHere")
 	}
 }

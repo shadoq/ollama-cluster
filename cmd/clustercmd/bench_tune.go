@@ -81,6 +81,8 @@ func placeText(place string) string {
 		return "tensor parallel"
 	case modeWorker:
 		return "worker first"
+	case modeAuto:
+		return "placement not known"
 	}
 	return place
 }
@@ -140,9 +142,15 @@ type tuneRun struct {
 	tensor  bool   // it ran with tensor parallelism
 }
 
-// ranAt is the placement the run ended up in.
+// ranAt is the placement the run ended up in, modeAuto when it is not known:
+// with no memory read on either machine (the status had no entry for the
+// model) a run is not taken for one on this machine, or the tuning would skip
+// measuring this machine alone and run the drafts wherever the policy puts
+// the model.
 func (r tuneRun) ranAt() string {
 	switch {
+	case r.vram == 0 && r.remote == 0:
+		return modeAuto
 	case r.remote == 0:
 		return modeHere
 	case r.tensor:
