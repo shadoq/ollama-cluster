@@ -213,6 +213,10 @@ func stopTensorPeer(pid int) {
 // GPUs holds, not the total: gpt-oss:120b (65 GB) logs 30663 MiB.
 const tensorBuffer = "Meta()"
 
+// TensorBuffer is the device llama-server logs the split buffers of tensor
+// parallelism for.
+const TensorBuffer = tensorBuffer
+
 // tensorShare is the memory one of the two GPUs holds in split buffers for
 // the llama-server with this PID when it runs with tensor parallelism; both
 // get equal halves (--tensor-split 1,1).

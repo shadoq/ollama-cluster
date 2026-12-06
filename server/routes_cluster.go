@@ -151,9 +151,7 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 			lm.WorkerSlots = llm.WorkerSlots(r.pid)
 			lm.FellBack = r.fellBack
 			if mp, ok := r.llama.(interface{ MemoryParts() []llm.MemoryPart }); ok {
-				for _, p := range mp.MemoryParts() {
-					lm.Memory = append(lm.Memory, cluster.MemoryPart{Device: p.Device, GPU: p.GPU, Kind: p.Kind, Pinned: p.Pinned, Size: p.Bytes})
-				}
+				lm.Memory = memoryParts(mp.MemoryParts(), lm.Tensor, lm.Devices)
 			}
 		}
 		r.refMu.Unlock()
@@ -161,6 +159,39 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, resp)
+}
+
+// memoryParts converts the memory of a runner for the status. With tensor
+// parallelism llama-server logs the split buffers once, for the virtual
+// device Meta(), at the size each GPU holds; they are listed for each GPU of
+// the model instead.
+func memoryParts(parts []llm.MemoryPart, tensor bool, devices []cluster.DeviceMemory) []cluster.MemoryPart {
+	var gpus []string
+	if tensor {
+		for _, d := range devices {
+			gpus = append(gpus, d.Name)
+		}
+	}
+	var out []cluster.MemoryPart
+	for _, p := range parts {
+		mp := cluster.MemoryPart{Device: p.Device, GPU: p.GPU, Kind: p.Kind, Pinned: p.Pinned, Size: p.Bytes}
+		if p.Device != llm.TensorBuffer || len(gpus) == 0 {
+			out = append(out, mp)
+			continue
+		}
+		for _, g := range gpus {
+			mp.Device = g
+			i := slices.IndexFunc(out, func(o cluster.MemoryPart) bool {
+				return o.Device == g && o.Kind == mp.Kind && o.Pinned == mp.Pinned
+			})
+			if i >= 0 {
+				out[i].Size += mp.Size
+			} else {
+				out = append(out, mp)
+			}
+		}
+	}
+	return out
 }
 
 // runnerDevices returns the memory of a runner per device. It uses the
