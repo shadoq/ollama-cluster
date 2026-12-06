@@ -66,7 +66,7 @@ sudo iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.
 |---|---|
 | `ollama cluster status` | machines, free memory, worker state, where loaded models sit, locations |
 | `ollama cluster ls [filter] [--files]` | every model with parameters, quantization, trained context, capabilities, whether it fits this machine or needs the worker (estimate), and where its files are: the Ollama store or a repository copy |
-| `ollama cluster ps` | loaded models with memory per machine, context in use, parallel slots, active requests and when they unload; free memory and state of each machine |
+| `ollama cluster ps [-v]` | loaded models with memory per machine, context in use, parallel slots, active requests and when they unload; free memory and state of each machine. `-v` adds what each model holds on each GPU and in RAM (weights, MoE experts and their GPU cache, KV cache, compute; RAM pinned for the GPU marked) and the memory of all models together |
 | `ollama cluster policy` | shows or sets where models go: `policy set auto\|spread\|worker-first [--from GB] [--keep-free-here GB]`, `policy tensor on\|off`, `policy model <name> here\|split\|worker\|tensor\|auto` |
 | `ollama cluster tune [<model>]` | shows or sets how one model runs on this machine: drafts, parallel slots, MoE experts in RAM with a GPU cache ([How one model runs here](#how-one-model-runs-here)) |
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |

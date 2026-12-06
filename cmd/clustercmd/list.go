@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -391,7 +392,7 @@ func printJSON(v any) error {
 // --- ps ---------------------------------------------------------------------
 
 func psCmd() *cobra.Command {
-	var asJSON bool
+	var asJSON, verbose bool
 	cmd := &cobra.Command{
 		Use:   "ps",
 		Short: "Show loaded models: memory per machine, context, parallel slots, active requests",
@@ -405,10 +406,14 @@ func psCmd() *cobra.Command {
 				return printJSON(m.status.Loaded)
 			}
 			printPS(m.status)
+			if verbose {
+				printMemoryDetail(os.Stdout, m.status)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "also show what each model holds where (weights, MoE experts and cache, KV cache, compute) and the memory Ollama takes in total")
 	return cmd
 }
 
@@ -573,4 +578,134 @@ func itoa(n int) string {
 		return ""
 	}
 	return fmt.Sprint(n)
+}
+
+// printMemoryDetail shows, for every loaded model, what it holds on each
+// device, then the memory all models take together.
+func printMemoryDetail(w io.Writer, st *cluster.StatusResponse) {
+	loaded := append([]cluster.LoadedModel(nil), st.Loaded...)
+	sort.Slice(loaded, func(i, j int) bool { return loaded[i].Model < loaded[j].Model })
+
+	gpuTotal := map[string]uint64{} // by device
+	var ram, pinned uint64
+	for _, l := range loaded {
+		fmt.Fprintf(w, "\n%s\n", l.Model)
+		if len(l.Memory) == 0 {
+			// no breakdown (MLX runner, older server): memory per device
+			for _, d := range l.Devices {
+				gpuTotal[d.Name] += d.Size
+				fmt.Fprintf(w, "  %-28s %9s\n", d.Name, humanBytes(d.Size))
+			}
+			if l.Size > l.VRAM {
+				ram += l.Size - l.VRAM
+				fmt.Fprintf(w, "  %-28s %9s\n", "RAM", humanBytes(l.Size-l.VRAM))
+			}
+			continue
+		}
+		for _, dev := range memoryDevices(l.Memory) {
+			var sum uint64
+			for _, p := range l.Memory {
+				if p.Device == dev {
+					sum += p.Size
+					if p.Pinned {
+						pinned += p.Size
+					}
+				}
+			}
+			if dev == "RAM" {
+				ram += sum
+			} else {
+				gpuTotal[dev] += sum
+			}
+			fmt.Fprintf(w, "  %-28s %9s  %s\n", dev, humanBytes(sum), memoryKinds(l.Memory, dev))
+		}
+	}
+
+	fmt.Fprintln(w)
+	var gpuSum uint64
+	var gpus []string
+	for _, d := range st.Devices {
+		if used, ok := gpuTotal[d.Name]; ok {
+			gpuSum += used
+			gpus = append(gpus, fmt.Sprintf("%s %s of %s", d.Name, humanBytes(used), humanBytes(d.TotalMemory)))
+			delete(gpuTotal, d.Name)
+		}
+	}
+	for name, used := range gpuTotal { // devices the scheduler no longer lists
+		gpuSum += used
+		gpus = append(gpus, fmt.Sprintf("%s %s", name, humanBytes(used)))
+	}
+	sort.Strings(gpus)
+	line := fmt.Sprintf("Ollama in total  GPU %s", humanBytes(gpuSum))
+	if len(gpus) > 0 {
+		line += " (" + strings.Join(gpus, ", ") + ")"
+	}
+	line += ", RAM " + humanBytes(ram)
+	if st.System != nil && st.System.Total > 0 {
+		line += " of " + humanBytes(st.System.Total)
+	}
+	fmt.Fprintf(w, "%s; %d model(s)\n", line, len(loaded))
+	if pinned > 0 {
+		fmt.Fprintf(w, "Of the RAM, %s is pinned for the GPU, which Windows shows as shared GPU memory.\n", humanBytes(pinned))
+	}
+	for _, d := range st.Devices {
+		if d.Integrated && !d.Remote {
+			fmt.Fprintln(w, "The GPU of this machine shares the system memory: GPU and RAM above are one memory.")
+			break
+		}
+	}
+}
+
+// memoryDevices lists the devices of a breakdown: GPUs first, RAM last.
+func memoryDevices(parts []cluster.MemoryPart) []string {
+	var devs []string
+	for _, p := range parts {
+		if !slices.Contains(devs, p.Device) {
+			devs = append(devs, p.Device)
+		}
+	}
+	sort.SliceStable(devs, func(i, j int) bool {
+		if (devs[i] == "RAM") != (devs[j] == "RAM") {
+			return devs[j] == "RAM"
+		}
+		return devs[i] < devs[j]
+	})
+	return devs
+}
+
+// memoryKinds describes what a model holds on one device, e.g. "weights
+// 1.7 GB, MoE cache 11.5 GB, KV cache 922 MB".
+func memoryKinds(parts []cluster.MemoryPart, dev string) string {
+	type sum struct{ all, pinned uint64 }
+	sums := map[string]*sum{}
+	var kinds []string
+	for _, p := range parts {
+		if p.Device != dev {
+			continue
+		}
+		s, ok := sums[p.Kind]
+		if !ok {
+			s = &sum{}
+			sums[p.Kind] = s
+			kinds = append(kinds, p.Kind)
+		}
+		s.all += p.Size
+		if p.Pinned {
+			s.pinned += p.Size
+		}
+	}
+	out := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		s := sums[k]
+		item := fmt.Sprintf("%s %s", k, humanBytes(s.all))
+		switch {
+		case s.pinned == 0:
+		case s.pinned == s.all:
+			item += " (pinned)"
+		default:
+			item += fmt.Sprintf(" (%s pinned)", humanBytes(s.pinned))
+		}
+		out = append(out, item)
+	}
+	return strings.Join(out, ", ")
 }

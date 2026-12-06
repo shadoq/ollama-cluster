@@ -106,6 +106,11 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 	gpus := s.sched.getGpuFn(ctx, runners)
+	if s.sched.getSystemInfoFn != nil {
+		if si := s.sched.getSystemInfoFn(); si.TotalMemory > 0 {
+			resp.System = &cluster.RAM{Total: si.TotalMemory, Free: si.FreeMemory}
+		}
+	}
 	for _, g := range gpus {
 		resp.Devices = append(resp.Devices, cluster.DeviceStatus{
 			ID:          g.ID,
@@ -145,6 +150,11 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 			lm.Tensor = llm.TensorParallel(r.pid)
 			lm.WorkerSlots = llm.WorkerSlots(r.pid)
 			lm.FellBack = r.fellBack
+			if mp, ok := r.llama.(interface{ MemoryParts() []llm.MemoryPart }); ok {
+				for _, p := range mp.MemoryParts() {
+					lm.Memory = append(lm.Memory, cluster.MemoryPart{Device: p.Device, GPU: p.GPU, Kind: p.Kind, Pinned: p.Pinned, Size: p.Bytes})
+				}
+			}
 		}
 		r.refMu.Unlock()
 		resp.Loaded = append(resp.Loaded, lm)

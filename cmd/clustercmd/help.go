@@ -153,8 +153,14 @@ Columns:
 
 Below: free and total memory on this machine and on each worker, and the
 worker state (idle, holding a split model, transport, or why it is not used).
-Changes nothing.`,
+
+-v also shows what each model holds on each GPU and in RAM: weights, MoE
+experts kept in RAM and their cache on the GPU, draft weights, KV cache,
+recurrent state and compute buffers, as llama-server allocated them; RAM
+pinned for the GPU is marked (Windows shows it as shared GPU memory). It
+ends with the memory all loaded models take together. Changes nothing.`,
 		example: `  ollama cluster ps
+  ollama cluster ps -v
   ollama cluster ps --json`,
 	},
 	"doctor": {

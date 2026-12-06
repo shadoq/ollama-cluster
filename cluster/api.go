@@ -20,6 +20,15 @@ type StatusResponse struct {
 
 	// Loaded are the models in memory and where they sit.
 	Loaded []LoadedModel `json:"loaded"`
+
+	// System is the memory of this machine.
+	System *RAM `json:"system,omitempty"`
+}
+
+// RAM is the system memory of this machine.
+type RAM struct {
+	Total uint64 `json:"total"`
+	Free  uint64 `json:"free"`
 }
 
 // DeviceStatus is a device as the scheduler sees it.
@@ -59,11 +68,29 @@ type LoadedModel struct {
 	// Size is the memory the model takes in total, VRAM the part on GPUs.
 	Size uint64 `json:"size,omitempty"`
 	VRAM uint64 `json:"vram,omitempty"`
+	// Memory is the memory of the model by device and kind, from the
+	// buffers llama-server logged at load.
+	Memory []MemoryPart `json:"memory,omitempty"`
+
 	// ExpiresAt is when an idle model is unloaded; KeepAlive below zero
 	// means never.
 	ExpiresAt time.Time     `json:"expires_at"`
 	KeepAlive time.Duration `json:"keep_alive"`
 	PID       int           `json:"pid,omitempty"`
+}
+
+// MemoryPart is the memory a model holds of one kind on one device.
+type MemoryPart struct {
+	// Device is the GPU, e.g. CUDA0 or RPC0[10.100.48.2:50052], or RAM.
+	Device string `json:"device"`
+	GPU    bool   `json:"gpu,omitempty"`
+	// Kind: weights, MoE experts, MoE cache, draft weights, KV cache,
+	// recurrent state or compute.
+	Kind string `json:"kind"`
+	// Pinned is system memory locked for the GPU (shown by Windows as
+	// shared GPU memory).
+	Pinned bool   `json:"pinned,omitempty"`
+	Size   uint64 `json:"size"`
 }
 
 // DeviceMemory is the memory a model holds on one device.

@@ -2,7 +2,10 @@ package clustercmd
 
 import (
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/cluster"
 )
 
 func TestTuneVariantOptions(t *testing.T) {
@@ -130,5 +133,41 @@ func TestTuneVariantStringWithPlace(t *testing.T) {
 	}
 	if (tuneVariant{place: modeHere}).base() {
 		t.Error("a placement variant is not the base")
+	}
+}
+
+func TestPrintMemoryDetail(t *testing.T) {
+	const gib = 1 << 30
+	st := &cluster.StatusResponse{
+		Devices: []cluster.DeviceStatus{{Name: "CUDA0", TotalMemory: 16 * gib}},
+		System:  &cluster.RAM{Total: 96 * gib},
+		Loaded: []cluster.LoadedModel{{
+			Model: "qwen4:latest",
+			Memory: []cluster.MemoryPart{
+				{Device: "CUDA0", GPU: true, Kind: "weights", Size: 2 * gib},
+				{Device: "CUDA0", GPU: true, Kind: "MoE cache", Size: 11 * gib},
+				{Device: "CUDA0", GPU: true, Kind: "KV cache", Size: gib},
+				{Device: "RAM", Kind: "weights", Pinned: true, Size: gib},
+				{Device: "RAM", Kind: "MoE experts", Pinned: true, Size: 19 * gib},
+				{Device: "RAM", Kind: "weights", Size: 13 * gib},
+			},
+		}},
+	}
+	var b strings.Builder
+	printMemoryDetail(&b, st)
+	out := b.String()
+	for _, want := range []string{
+		"MoE cache 11.8 GB",
+		"MoE experts 20.4 GB (pinned)",
+		"weights 15.0 GB (1.1 GB pinned)",
+		"Ollama in total  GPU 15.0 GB (CUDA0 15.0 GB of 17.2 GB), RAM 35.4 GB of 103.1 GB; 1 model(s)",
+		"21.5 GB is pinned for the GPU",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if strings.Index(out, "CUDA0") > strings.Index(out, "RAM ") {
+		t.Errorf("GPU after RAM:\n%s", out)
 	}
 }

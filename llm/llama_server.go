@@ -158,6 +158,7 @@ type llamaServerRunner struct {
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+	memParts           []MemoryPart
 	memHostModel       uint64 // model weight bytes in host buffers that hold weights of offloaded layers (e.g. CUDA_Host with --cpu-moe)
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
@@ -1369,6 +1370,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
 	s.memHostModel = 0
+	s.memParts = nil
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -3168,13 +3170,46 @@ type memoryParsingWriter struct {
 	inner   io.Writer
 	runner  *llamaServerRunner
 	buffers map[memoryBufferKey]memoryBuffer
+
+	// scope counts the llama contexts of the current load: the main one,
+	// an MTP or draft context, each with KV and compute buffers of its own.
+	scope int
+	// seen counts the buffers of one kind logged in the current scope; a
+	// context logs e.g. two KV buffers (attention and indexer) on one GPU.
+	seen map[memoryBufferKey]int
+	// draft is set from a log line that starts a draft model or context
+	// until its context is constructed: its model buffers come on top of
+	// the target's, they are no new load pass.
+	draft bool
+	// hostExperts is the size of the MoE experts kept in system memory, as
+	// the MoE cache reports it.
+	hostExperts uint64
 }
 
 type memoryBufferKey struct {
 	component string
 	backend   string
 	kind      string
+	scope     int    // per-context kinds: the context the buffer belongs to
+	n         int    // per-context kinds: the how-many-th of its kind in the context
+	size      uint64 // compute: re-reserved compute buffers repeat their size
 }
+
+// perContextKind reports whether every context allocates its own buffer of
+// this kind once, so that two lines are two buffers.
+func perContextKind(kind string) bool {
+	switch kind {
+	case "KV", "RS", "output", "layer input", "rotation", "h_nextn":
+		return true
+	}
+	return false
+}
+
+var (
+	llamaContextRegex = regexp.MustCompile(`constructing llama_context`)
+	draftStartRegex   = regexp.MustCompile(`(?i)(creating|loading)\s+(the\s+)?(MTP\s+)?draft`)
+	hostExpertsRegex  = regexp.MustCompile(`MoE cache size\s*=\s*[\d.]+\s*MiB for ([\d.]+) MiB of host experts`)
+)
 
 type memoryBuffer struct {
 	bytes uint64
@@ -3258,36 +3293,90 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
 			}
-			for _, match := range moeCacheSizeRegex.FindAllSubmatch(b, -1) {
-				if mib, err := strconv.ParseFloat(string(match[3]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
-					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   string(match[2]),
-						kind:      "moe cache",
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
-				}
-			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
-					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
-				}
+			for _, line := range bytes.Split(b, []byte("\n")) {
+				w.parseLineLocked(line)
 			}
 		}()
 	}
 	return w.inner.Write(b)
+}
+
+// parseLineLocked takes one log line in order: contexts and draft markers
+// decide which buffer lines are new buffers and which repeat one.
+func (w *memoryParsingWriter) parseLineLocked(line []byte) {
+	if w.buffers == nil {
+		w.buffers = make(map[memoryBufferKey]memoryBuffer)
+		w.seen = make(map[memoryBufferKey]int)
+	}
+	if llamaContextRegex.Match(line) {
+		w.scope++
+		w.draft = false
+		clear(w.seen)
+		return
+	}
+	if draftStartRegex.Match(line) {
+		w.draft = true
+	}
+	if match := moeCacheSizeRegex.FindSubmatch(line); match != nil {
+		if mib, err := strconv.ParseFloat(string(match[3]), 64); err == nil {
+			w.buffers[memoryBufferKey{component: string(match[1]), backend: string(match[2]), kind: "moe cache"}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			if m := hostExpertsRegex.FindSubmatch(line); m != nil {
+				if mib, err := strconv.ParseFloat(string(m[1]), 64); err == nil {
+					w.hostExperts = uint64(mib * 1024 * 1024)
+				}
+			}
+			w.updateRunnerMemoryLocked()
+		}
+		return
+	}
+	match := bufferSizeRegex.FindSubmatch(line)
+	if match == nil {
+		return
+	}
+	mib, err := strconv.ParseFloat(string(match[4]), 64)
+	if err != nil {
+		return
+	}
+	size := uint64(mib * 1024 * 1024)
+	key := memoryBufferKey{component: string(match[1]), backend: string(match[2]), kind: string(match[3])}
+	switch {
+	case key.kind == "model" && w.draft:
+		key.component = "draft " + key.component
+	case key.kind == "model":
+		// the model again: a fit probe was logged before the final load,
+		// whose buffers replace all of the probe
+		if _, again := w.buffers[key]; again && w.scope > 0 || again && w.hasContextBuffersLocked() {
+			// the output buffer is logged once, before the probe ends
+			for k := range w.buffers {
+				if k.kind != "output" {
+					delete(w.buffers, k)
+				}
+			}
+			clear(w.seen)
+			w.scope = 0
+			w.hostExperts = 0
+		}
+	case perContextKind(key.kind):
+		key.scope = w.scope
+		base := key
+		key.n = w.seen[base]
+		w.seen[base]++
+	case key.kind == "compute":
+		key.size = size
+	}
+	w.buffers[key] = memoryBuffer{bytes: size}
+	w.updateRunnerMemoryLocked()
+}
+
+// hasContextBuffersLocked reports whether buffers of a context were logged
+// since the model buffers.
+func (w *memoryParsingWriter) hasContextBuffersLocked() bool {
+	for k := range w.buffers {
+		if k.kind != "model" && k.kind != "moe cache" {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
@@ -3334,6 +3423,115 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memCPUMappedModel = cpuMappedModel
 	w.runner.memHostModel = hostModel
 	w.runner.vramByDevice = byDevice
+	w.runner.memParts = memoryParts(w.buffers, w.hostExperts)
+}
+
+// MemoryPart is memory a loaded model holds of one kind on one device, as
+// llama-server logged its buffers.
+type MemoryPart struct {
+	// Device is the GPU (CUDA0, RPC0[10.0.0.2:50052], ...) or "RAM" for
+	// system memory.
+	Device string
+	GPU    bool
+	// Kind is what the memory holds: weights, MoE experts, MoE cache, KV
+	// cache, recurrent state, compute, draft weights.
+	Kind string
+	// Pinned is system memory locked for the GPU (CUDA_Host and the like);
+	// Windows shows it as shared GPU memory.
+	Pinned bool
+	Bytes  uint64
+}
+
+const (
+	MemWeights      = "weights"
+	MemExperts      = "MoE experts"
+	MemMoECache     = "MoE cache"
+	MemKV           = "KV cache"
+	MemRecurrent    = "recurrent state"
+	MemCompute      = "compute"
+	MemDraftWeights = "draft weights"
+)
+
+// memoryParts sums the buffers by device and kind. hostExperts, the MoE
+// experts in system memory, are counted out of the weights in pinned host
+// buffers, where --cpu-moe puts them.
+func memoryParts(buffers map[memoryBufferKey]memoryBuffer, hostExperts uint64) []MemoryPart {
+	type partKey struct {
+		device string
+		gpu    bool
+		kind   string
+		pinned bool
+	}
+	sums := map[partKey]uint64{}
+	for key, b := range buffers {
+		if b.bytes == 0 {
+			continue
+		}
+		pk := partKey{device: "RAM", kind: MemCompute}
+		if isGPUBuffer(key.backend) {
+			pk.device, pk.gpu = deviceName(key.backend), true
+		} else {
+			pk.pinned = strings.HasSuffix(key.backend, "_Host")
+		}
+		switch key.kind {
+		case "model":
+			pk.kind = MemWeights
+			if strings.HasPrefix(key.component, "draft ") {
+				pk.kind = MemDraftWeights
+			}
+		case "moe cache":
+			pk.kind = MemMoECache
+		case "KV":
+			pk.kind = MemKV
+		case "RS":
+			pk.kind = MemRecurrent
+		}
+		sums[pk] += b.bytes
+	}
+	if hostExperts > 0 {
+		pinned := partKey{device: "RAM", kind: MemWeights, pinned: true}
+		if w := sums[pinned]; w > 0 {
+			experts := min(hostExperts, w)
+			sums[partKey{device: "RAM", kind: MemExperts, pinned: true}] += experts
+			if sums[pinned] -= experts; sums[pinned] == 0 {
+				delete(sums, pinned)
+			}
+		}
+	}
+	parts := make([]MemoryPart, 0, len(sums))
+	for k, v := range sums {
+		parts = append(parts, MemoryPart{Device: k.device, GPU: k.gpu, Kind: k.kind, Pinned: k.pinned, Bytes: v})
+	}
+	order := []string{MemWeights, MemExperts, MemMoECache, MemDraftWeights, MemKV, MemRecurrent, MemCompute}
+	slices.SortFunc(parts, func(a, b MemoryPart) int {
+		if a.GPU != b.GPU {
+			if a.GPU {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.Device, b.Device); c != 0 {
+			return c
+		}
+		if c := slices.Index(order, a.Kind) - slices.Index(order, b.Kind); c != 0 {
+			return c
+		}
+		if a.Pinned != b.Pinned {
+			if a.Pinned {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	return parts
+}
+
+// MemoryParts is the memory of the loaded model by device and kind.
+func (s *llamaServerRunner) MemoryParts() []MemoryPart {
+	s.memoryMu.Lock()
+	defer s.memoryMu.Unlock()
+	return slices.Clone(s.memParts)
 }
 
 // VRAMByGPU returns the VRAM used by this runner on the specified device.

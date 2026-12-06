@@ -1,7 +1,9 @@
 package llm
 
 import (
+	"io"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -56,5 +58,101 @@ func TestIsMoEExpertTensor(t *testing.T) {
 		if got := isMoEExpertTensor(name); got != want {
 			t.Errorf("isMoEExpertTensor(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+// qwen4 (Qwen4 35B A3B) with --cpu-moe --moe-cache-mib 11000, an MTP draft
+// context and the vision projector, as llama-server b12973 logged it. Every
+// context logs KV buffers of its own, two per context on one GPU; compute
+// buffers are reserved again with the same sizes after warm-up.
+var qwen4ExpertsInRAMLog = []string{
+	"load_tensors:        CUDA0 model buffer size =  1597.52 MiB",
+	"load_tensors:    CUDA_Host model buffer size = 19370.81 MiB",
+	"load_tensors:   CPU_Mapped model buffer size = 13428.04 MiB",
+	"llama_context: constructing llama_context",
+	"llama_context:  CUDA_Host  output buffer size =     0.95 MiB",
+	"llama_kv_cache:      CUDA0 KV buffer size =   640.00 MiB",
+	"llama_memory_recurrent:      CUDA0 RS buffer size =    66.45 MiB",
+	"llama_kv_cache:      CUDA0 KV buffer size =   160.00 MiB",
+	"impl:      CUDA0 MoE cache size = 10997.44 MiB for 19098.00 MiB of host experts, 0% of the misses on the CPU",
+	"sched_reserve:      CUDA0 compute buffer size =   471.27 MiB",
+	"sched_reserve:  CUDA_Host compute buffer size =    28.60 MiB",
+	"common_speculative_init_result: creating MTP draft context against the target model 'x'",
+	"llama_context: constructing llama_context",
+	"llama_context:  CUDA_Host  output buffer size =     0.95 MiB",
+	"llama_kv_cache:      CUDA0 KV buffer size =    64.00 MiB",
+	"llama_kv_cache:      CUDA0 KV buffer size =    16.00 MiB",
+	"sched_reserve:      CUDA0 compute buffer size =   278.01 MiB",
+	"sched_reserve:  CUDA_Host compute buffer size =    28.56 MiB",
+	"mtmd_context:        CPU compute buffer size =   248.10 MiB",
+	"h_nextn_dev_alloc:      CUDA0 h_nextn buffer size =    16.03 MiB",
+	"sched_reserve:      CUDA0 compute buffer size =   278.01 MiB",
+	"sched_reserve:  CUDA_Host compute buffer size =    28.56 MiB",
+	"sched_reserve:      CUDA0 compute buffer size =   471.27 MiB",
+	"sched_reserve:  CUDA_Host compute buffer size =    28.60 MiB",
+}
+
+func TestMemoryPartsExpertsInRAM(t *testing.T) {
+	runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	// one write with all lines and line by line must agree
+	w.Write([]byte(strings.Join(qwen4ExpertsInRAMLog, "\n") + "\n"))
+
+	mib := func(m float64) uint64 { return uint64(m * 1024 * 1024) }
+	near := func(got, want uint64) bool { return max(got, want)-min(got, want) <= 8*1024 }
+
+	want := map[[2]string]float64{
+		{"CUDA0", MemWeights}:   1597.52,
+		{"CUDA0", MemMoECache}:  10997.44,
+		{"CUDA0", MemKV}:        640 + 160 + 64 + 16,
+		{"CUDA0", MemRecurrent}: 66.45,
+		{"CUDA0", MemCompute}:   471.27 + 278.01 + 16.03,
+		{"RAM", MemExperts}:     19098,
+		{"RAM", MemWeights}:     19370.81 - 19098 + 13428.04,
+		{"RAM", MemCompute}:     0.95*2 + 28.60 + 28.56 + 248.10,
+	}
+	got := map[[2]string]uint64{}
+	for _, p := range runner.MemoryParts() {
+		got[[2]string{p.Device, p.Kind}] += p.Bytes
+		if p.Kind == MemExperts && !p.Pinned {
+			t.Errorf("experts in RAM not marked pinned")
+		}
+	}
+	for k, v := range want {
+		if !near(got[k], mib(v)) {
+			t.Errorf("%s %s = %.2f MiB, want %.2f", k[0], k[1], float64(got[k])/(1<<20), v)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("parts %v", got)
+	}
+
+	gpu := 1597.52 + 10997.44 + 880 + 66.45 + 765.31
+	total, vram := runner.MemorySize()
+	if !near(vram, mib(gpu)) {
+		t.Errorf("vram = %.2f MiB, want %.2f", float64(vram)/(1<<20), gpu)
+	}
+	if !near(total, mib(gpu+19370.81+13428.04+0.95*2+28.60+28.56+248.10)) {
+		t.Errorf("total = %.2f MiB", float64(total)/(1<<20))
+	}
+}
+
+func TestMemoryPartsDraftModel(t *testing.T) {
+	runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	for _, l := range []string{
+		"load_tensors:        CUDA0 model buffer size =  4000.00 MiB",
+		"llama_context: constructing llama_context",
+		"llama_kv_cache:      CUDA0 KV buffer size =  1000.00 MiB",
+		"srv    load_model: loading draft model 'd.gguf'",
+		"load_tensors:        CUDA0 model buffer size =   500.00 MiB",
+		"llama_context: constructing llama_context",
+		"llama_kv_cache:      CUDA0 KV buffer size =   100.00 MiB",
+	} {
+		w.Write([]byte(l + "\n"))
+	}
+	_, vram := runner.MemorySize()
+	if want := uint64(5600 * 1024 * 1024); vram != want {
+		t.Fatalf("vram = %d MiB, want 5600: the draft model must not replace the target", vram>>20)
 	}
 }
