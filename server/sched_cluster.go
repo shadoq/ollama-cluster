@@ -52,6 +52,9 @@ func (s *Scheduler) clusterLoadLocked() clusterLoad {
 		r.refMu.Lock()
 		busy, gpus, name := r.refCount > 0, r.gpus, r.modelKey
 		r.refMu.Unlock()
+		if m := r.model.Load(); m != nil && m.ShortName != "" {
+			name = m.ShortName
+		}
 		if !busy {
 			continue
 		}
