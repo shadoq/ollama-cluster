@@ -43,4 +43,12 @@ cp -a dist/lib/ollama "$ctx/lib/"
 [ -x "$ctx/lib/ollama/ggml-rpc-server" ] || { echo "ggml-rpc-server missing from the build" >&2; exit 1; }
 
 docker build -f Dockerfile.cluster -t "$TAG" "$ctx"
+# every backend library must load: ggml skips one with a missing dependency
+# silently, and the worker then fails with "Failed to find RPC backend"
+missing=$(docker run --rm --entrypoint sh "$TAG" -c 'cd /usr/lib/ollama && LD_LIBRARY_PATH=/usr/lib/ollama:/usr/lib/ollama/cuda_v13 ldd libggml-*.so cuda_v13/libggml-*.so 2>&1 | grep "not found" | grep -v "libcuda.so"' || true)
+if [ -n "$missing" ]; then
+    echo "image $TAG is missing libraries of the ggml backends:" >&2
+    echo "$missing" >&2
+    exit 1
+fi
 echo "built $TAG"
