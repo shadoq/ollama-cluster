@@ -73,7 +73,7 @@ const (
 	keepRequests = 200 // shown as the last requests
 	keepLog      = 300
 	keepDone     = 50000
-	keepHistory  = 24 * time.Hour
+	keepHistory  = 48 * time.Hour
 
 	// Request fields come from clients; long values are cut and the count
 	// per model keeps at most maxModels names, the rest go to otherModels.

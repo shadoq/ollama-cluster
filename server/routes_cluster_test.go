@@ -118,6 +118,16 @@ func TestTailWriterStreamTime(t *testing.T) {
 	if got := tw.tokens(); got.GenTokens != 2 || got.GenDuration != 0 {
 		t.Fatalf("single: %+v", got)
 	}
+
+	// a few chunks for many tokens (a tool call sent at once): no time
+	c, _ = gin.CreateTestContext(httptest.NewRecorder())
+	tw = &tailWriter{ResponseWriter: c.Writer}
+	for _, chunk := range []string{`data: {"choices":[{"delta":{"role":"assistant"}}]}`, `data: {"choices":[{"delta":{"tool_calls":[]}}]}`, `data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":500}}`} {
+		_, _ = tw.WriteString(chunk)
+	}
+	if got := tw.tokens(); got.GenTokens != 500 || got.GenDuration != 0 {
+		t.Fatalf("burst: %+v", got)
+	}
 }
 
 func TestClusterLocalOnly(t *testing.T) {

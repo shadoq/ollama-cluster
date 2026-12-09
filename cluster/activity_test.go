@@ -75,6 +75,8 @@ func TestHistory(t *testing.T) {
 		a.done = append(a.done, Request{Start: now.Add(-time.Duration(i) * time.Minute), Model: "m", Status: 200, Duration: 2 * time.Second, Tokens: Tokens{GenTokens: 100, GenDuration: time.Second}})
 	}
 	a.done = append(a.done, Request{Start: now.Add(-2 * time.Minute), Model: "other", Status: 500, Duration: time.Second, Tokens: Tokens{GenTokens: 50}})
+	// a generation time measured wrong (500 tokens in 10 ms) is left out of the speed
+	a.done = append(a.done, Request{Start: now.Add(-3 * time.Minute), Model: "m", Status: 200, Duration: time.Second, Tokens: Tokens{GenTokens: 500, GenDuration: 10 * time.Millisecond}})
 
 	h := a.History(time.Hour)
 	if h.SampleStep != 10 || len(h.Samples) < 355 || len(h.Samples) > 361 {
@@ -94,6 +96,9 @@ func TestHistory(t *testing.T) {
 			reqs += m.Requests
 			errs += m.Errors
 			if name == "m" && m.TokPerSec > 0 {
+				if m.TokPerSec != 100 {
+					t.Fatalf("speed %v, want 100 (implausible request counted?)", m.TokPerSec)
+				}
 				speed = m.TokPerSec
 			}
 			if name == "other" && (m.TokPerSec != 0 || m.GenTokens != 50) {
@@ -101,7 +106,7 @@ func TestHistory(t *testing.T) {
 			}
 		}
 	}
-	if reqs != 31 || errs != 1 || speed != 100 {
+	if reqs != 32 || errs != 1 || speed != 100 {
 		t.Fatalf("requests %d, errors %d, speed %v", reqs, errs, speed)
 	}
 	if len(h.Models) != 2 || h.Models[0] != "m" {

@@ -15,13 +15,13 @@ import (
 )
 
 // ClusterHistoryHandler returns the load and the requests of the last
-// ?minutes= (default 60, at most one day).
+// ?minutes= (default 60, at most two days).
 func (s *Server) ClusterHistoryHandler(c *gin.Context) {
 	minutes, err := strconv.Atoi(c.DefaultQuery("minutes", "60"))
 	if err != nil || minutes < 1 {
 		minutes = 60
 	}
-	minutes = min(minutes, 24*60)
+	minutes = min(minutes, 48*60)
 	c.JSON(http.StatusOK, cluster.Recorder.History(time.Duration(minutes)*time.Minute))
 }
 
@@ -118,14 +118,21 @@ type tailWriter struct {
 
 // tokens returns the token counts of the response. When the response does
 // not report the generation time (OpenAI-compatible endpoints) and was
-// streamed, the time from the first to the last chunk stands in for it.
+// streamed token by token, the time from the first to the last chunk stands
+// in for it. A stream of a few chunks for many tokens (tool calls and
+// thinking sent at once at the end) tells nothing about the speed: its
+// tokens arrive in milliseconds, which once showed as 10000 tokens/s.
 func (w *tailWriter) tokens() cluster.Tokens {
 	t := tokensFrom(w.tail)
-	if t.GenTokens > 0 && t.GenDuration == 0 && w.writes > 2 {
+	if t.GenTokens > 0 && t.GenDuration == 0 && w.writes > 2 && w.writes*streamTokensPerChunk >= t.GenTokens {
 		t.GenDuration = w.last.Sub(w.first)
 	}
 	return t
 }
+
+// streamTokensPerChunk is how many tokens one chunk of a stream may carry
+// on average for the chunk times to measure the generation.
+const streamTokensPerChunk = 4
 
 const tailSize = 4 << 10
 

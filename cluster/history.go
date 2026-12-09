@@ -93,6 +93,10 @@ type ModelStats struct {
 	genSec    float64
 }
 
+// maxTokPerSec is more than any model generates for one request; a request
+// that reports more measured its time wrong and is left out of the speed.
+const maxTokPerSec = 2000
+
 const (
 	maxPoints  = 360
 	maxBuckets = 60
@@ -156,7 +160,7 @@ func (a *Activity) History(span time.Duration) HistoryResponse {
 		m.GenTokens += r.GenTokens
 		// speed only from requests that tell their generation time; the
 		// whole request time would include the prompt and the queue
-		if r.GenTokens > 0 && r.GenDuration > 0 {
+		if r.GenTokens > 0 && r.GenDuration > 0 && float64(r.GenTokens)/r.GenDuration.Seconds() <= maxTokPerSec {
 			m.genTokens += r.GenTokens
 			m.genSec += r.GenDuration.Seconds()
 		}

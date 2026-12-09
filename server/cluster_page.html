@@ -235,14 +235,15 @@ function renderActivity(act) {
 
 // --- charts -------------------------------------------------------------------
 
-const RANGES = [["15 min", 15], ["1 h", 60], ["6 h", 360], ["24 h", 1440]];
+const RANGES = [["1 min", 1], ["1 h", 60], ["2 h", 120], ["4 h", 240], ["6 h", 360], ["12 h", 720], ["24 h", 1440], ["48 h", 2880]];
 const PALETTE = ["#2f6fed", "#e8762d", "#1f9d55", "#c2417e", "#8a4fe0", "#0f9fb5", "#b58b00", "#d64545", "#5a6b8c", "#7fb800"];
 let range = 60, historyAt = 0;
 // a model keeps its color while the page is open
 const modelColors = {};
 try { range = Number(localStorage.getItem("cluster-range")) || 60; } catch (e) {}
+if (!RANGES.some(([, m]) => m === range)) range = 60;
 
-function hm(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
+function hm(t) { return new Date(t).toLocaleTimeString([], range <= 15 ? {hour: "2-digit", minute: "2-digit", second: "2-digit"} : range > 1440 ? {weekday: "short", hour: "2-digit", minute: "2-digit"} : {hour: "2-digit", minute: "2-digit"}); }
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 function machineColor(i) { return i === 0 ? cssVar("--accent") : i === 1 ? cssVar("--remote") : PALETTE[(i + 3) % PALETTE.length]; }
 
@@ -399,7 +400,7 @@ function renderRanges() {
 }
 
 async function refreshHistory(force) {
-  if (!force && Date.now() - historyAt < 10000) return;
+  if (!force && Date.now() - historyAt < (range <= 15 ? 2000 : 10000)) return;
   historyAt = Date.now();
   const r = await fetch(`api/cluster/history?minutes=${range}`, {cache: "no-store"});
   if (!r.ok) throw new Error("history " + r.status);
