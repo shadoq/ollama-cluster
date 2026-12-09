@@ -57,7 +57,8 @@ const (
 
 	// Placements of one model, decided by the policy or a rule in Models.
 	PlaceAuto   = "auto"   // this machine when it fits, else split
-	PlaceHere   = "here"   // this machine only
+	PlaceHere   = "here"   // one machine, this one first; the balancer may move it whole to an idle worker
+	PlacePin    = "pin"    // this machine only, never moved by the balancer
 	PlaceSplit  = "split"  // across this machine and the worker
 	PlaceWorker = "worker" // on the worker; split with the worker filled first when it does not fit there
 	PlaceTensor = "tensor" // across this machine and the worker with tensor parallelism, else as the policy says
@@ -88,8 +89,15 @@ type Config struct {
 	// on each machine; otherwise the policy decides.
 	Tensor bool `json:"tensor,omitempty"`
 
-	// Models fixes the placement of single models: PlaceHere, PlaceSplit,
-	// PlaceWorker, PlaceTensor or PlaceAuto, by model name.
+	// Balance, on unless set to false, loads a model whole on an idle worker
+	// instead of this machine while a model here is answering requests: a
+	// model that fits on the worker (rules here, auto, tensor and the policy)
+	// then does not wait for the busy GPU here. Models already loaded stay
+	// where they are, and rules pin, split and worker are kept.
+	Balance *bool `json:"balance,omitempty"`
+
+	// Models fixes the placement of single models: PlaceHere, PlacePin,
+	// PlaceSplit, PlaceWorker, PlaceTensor or PlaceAuto, by model name.
 	Models map[string]string `json:"models,omitempty"`
 
 	// Tuning holds run settings of single models on this machine (drafts,
@@ -239,10 +247,13 @@ func (c *Config) ActiveWorkers() []Worker {
 	return workers
 }
 
+// PlacementNames lists the placements of a model for messages.
+const PlacementNames = "here, pin, split, worker, tensor or auto"
+
 // ValidPlacement reports whether p is a placement of a model.
 func ValidPlacement(p string) bool {
 	switch p {
-	case PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor:
+	case PlaceAuto, PlaceHere, PlacePin, PlaceSplit, PlaceWorker, PlaceTensor:
 		return true
 	}
 	return false
@@ -265,7 +276,7 @@ func (c *Config) Validate() error {
 	}
 	for m, p := range c.Models {
 		if !ValidPlacement(p) {
-			return fmt.Errorf("model %s: placement must be %s, %s, %s, %s or %s", m, PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor)
+			return fmt.Errorf("model %s: placement must be %s", m, PlacementNames)
 		}
 	}
 	for m, t := range c.Tuning {
@@ -313,6 +324,12 @@ func (c *Config) PolicyPlacement(size uint64) string {
 		return PlaceSplit
 	}
 	return PlaceAuto
+}
+
+// Balancing reports whether the balancer may load a model on an idle worker
+// while this machine is busy; it is on unless Balance is false.
+func (c *Config) Balancing() bool {
+	return c.Balance == nil || *c.Balance
 }
 
 // Spread reports whether every model should be split across all devices.

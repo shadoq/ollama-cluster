@@ -37,11 +37,43 @@ func placementOptions(model string, f *gguf.Model, opts api.Options) api.Options
 	return opts
 }
 
+// clusterLoad is what the loaded models are doing right now: a model of
+// which answers a request keeps the machines it runs on busy.
+type clusterLoad struct {
+	localBusy  string // a model computing on this machine, "" when idle
+	workerBusy string // a model computing on a cluster worker, "" when idle
+}
+
+// clusterLoadLocked reports which machines the loaded models keep busy.
+// s.loadedMu must be held.
+func (s *Scheduler) clusterLoadLocked() clusterLoad {
+	var load clusterLoad
+	for _, r := range s.loaded {
+		r.refMu.Lock()
+		busy, gpus, name := r.refCount > 0, r.gpus, r.modelKey
+		r.refMu.Unlock()
+		if !busy {
+			continue
+		}
+		if len(gpus) == 0 {
+			load.localBusy = name // on the CPU of this machine
+		}
+		for _, g := range gpus {
+			if g.Library == cluster.RemoteLibrary {
+				load.workerBusy = name
+			} else {
+				load.localBusy = name
+			}
+		}
+	}
+	return load
+}
+
 // selectModelPlacement is selectLlamaServerPlacementWithReclaim for a named
 // model, so placement rules for single models apply.
-func selectModelPlacement(model string, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
+func selectModelPlacement(model string, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options, load clusterLoad) ([]ml.DeviceInfo, api.Options) {
 	if local, remote := cluster.SplitDevices(gpus); len(remote) > 0 {
-		return selectClusterPlacement(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts)
+		return placeOnCluster(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts, load)
 	}
 	selected, launchOpts := selectLlamaServerPlacementWithReclaim(systemInfo, gpus, predictedVRAM, reclaimable, opts)
 	// memory kept free here holds also while no worker is usable
@@ -70,6 +102,14 @@ const workerMargin = 1024 * format.MebiByte
 // keep memory free on this machine, send models from a size up to the worker
 // first (worker-first) and fix the placement of single models.
 func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
+	return placeOnCluster(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts, clusterLoad{})
+}
+
+// placeOnCluster is selectClusterPlacement knowing what the loaded models are
+// doing: while a model here answers requests and the worker is idle, the
+// balancer loads a model that fits on the worker there whole (see
+// balanceToWorker).
+func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options, load clusterLoad) ([]ml.DeviceInfo, api.Options) {
 	cfg, err := cluster.LoadConfig()
 	if err != nil {
 		cfg = &cluster.Config{}
@@ -95,11 +135,21 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 	if split != nil {
 		place = cluster.PlaceSplit
 	}
+	forced := split != nil
 	if t := opts.ClusterTensor; t != nil {
 		if *t {
 			place = cluster.PlaceTensor
+			forced = true
 		} else if place == cluster.PlaceTensor {
 			place = cfg.PolicyPlacement(predictedVRAM)
+		}
+	}
+	if place == cluster.PlacePin {
+		return localOnly("placement rule pin")
+	}
+	if !forced && cfg.Balancing() {
+		if selected, launchOpts, ok := balanceToWorker(model, place, local, remote, predictedVRAM, opts, load); ok {
+			return selected, launchOpts
 		}
 	}
 	if place == cluster.PlaceHere {
@@ -183,6 +233,44 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 		"placement", place)
 	logSelectedGPUGroup(append(local, remote...), selected)
 	return selected, launchOpts
+}
+
+// balanceToWorker loads a model whole on an idle cluster worker while a model
+// on this machine answers requests, so the new model does not share the busy
+// GPU here (or, with tensor parallelism, wait for it at every layer). It
+// applies to models that would run on one machine or by the policy (here,
+// auto, tensor); split and worker rules decide themselves, pin never moves.
+// The worker must have a free RPC slot, compute nothing and fit the whole
+// model; a model of unknown size is not moved.
+func balanceToWorker(model, place string, local, remote []ml.DeviceInfo, predictedVRAM uint64, opts api.Options, load clusterLoad) ([]ml.DeviceInfo, api.Options, bool) {
+	switch place {
+	case cluster.PlaceHere, cluster.PlaceAuto, cluster.PlaceTensor:
+	default:
+		return nil, opts, false
+	}
+	if load.localBusy == "" || load.workerBusy != "" || predictedVRAM == 0 {
+		return nil, opts, false
+	}
+	// one worker device: llama-server would split the model across several
+	var best *ml.DeviceInfo
+	for i := range remote {
+		if best == nil || remote[i].FreeMemory > best.FreeMemory {
+			best = &remote[i]
+		}
+	}
+	if best == nil || best.FreeMemory <= workerMargin || predictedVRAM > (best.FreeMemory-workerMargin)*clusterLocalFitPercent/100 {
+		return nil, opts, false
+	}
+	launchOpts := opts
+	launchOpts.MainGPU = nil
+	slog.Info("balancing: this machine is busy, loading model on the idle cluster worker", "model", model,
+		"busy_here", load.localBusy,
+		"placement", place,
+		"predicted", format.HumanBytes2(predictedVRAM),
+		"worker_available", format.HumanBytes2(best.FreeMemory))
+	selected := []ml.DeviceInfo{*best}
+	logSelectedGPUGroup(append(local, remote...), selected)
+	return selected, launchOpts, true
 }
 
 // tensorSlack is the share of the model, on top of its half, that each

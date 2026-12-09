@@ -20,8 +20,12 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: baseline; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 1; }
-header h1 { font-size: 17px; margin: 0; }
+header { display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: baseline; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 1; }
+header h1 { font-size: 17px; margin: 0; white-space: nowrap; }
+header .summary { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow-x: auto; scrollbar-width: none; font-variant-numeric: tabular-nums; }
+header .summary::-webkit-scrollbar { display: none; }
+header .summary b { font-weight: 600; }
+header .summary > span { white-space: nowrap; }
 header .meta { color: var(--muted); }
 header .right { margin-left: auto; display: flex; gap: 10px; align-items: center; }
 button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
@@ -46,6 +50,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .bar .local { background: var(--accent); } .bar .remote { background: var(--remote); } .bar .other { background: var(--muted); opacity: .45; }
 .pill { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 12px; border: 1px solid var(--line); }
 .scroll { max-height: 420px; overflow: auto; }
+.scroll-x { overflow-x: auto; }
 .log td { padding: 3px 8px 3px 0; }
 .wrap { word-break: break-word; }
 .ranges { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
@@ -61,19 +66,24 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 .tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; display: none; }
 @media (max-width: 600px) { .charts { grid-template-columns: 1fr; } }
-@media (max-width: 600px) { main { padding: 12px; grid-template-columns: 1fr; } header { padding: 12px; } }
+@media (max-width: 600px) {
+  main { padding: 12px; grid-template-columns: 1fr; }
+  header { padding: 8px 12px; gap: 4px 12px; }
+  header h1 { font-size: 15px; }
+  header .summary { order: 3; flex-basis: 100%; font-size: 13px; white-space: normal; }
+  header #updated { display: none; }
+}
 </style>
 </head>
 <body>
 <header>
   <h1>Ollama cluster</h1>
-  <span class="meta" id="version">-</span>
-  <span class="meta" id="uptime"></span>
+  <span class="summary" id="summary"></span>
   <span class="right"><span class="meta" id="updated">loading</span><button id="pause">Pause</button></span>
 </header>
 <main>
   <section class="wide"><h2>Machines</h2><div class="machines" id="machines"></div></section>
-  <section class="wide"><h2>Loaded models</h2><div id="loaded"></div></section>
+  <section class="wide"><h2>Loaded models</h2><div class="scroll-x" id="loaded"></div></section>
   <section class="wide"><h2>Over time</h2>
     <div class="ranges" id="ranges"></div>
     <div class="charts" id="charts"></div>
@@ -82,6 +92,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   <section><h2>Requests since start</h2><div id="totals"></div></section>
   <section class="wide"><h2>Last requests</h2><div class="scroll" id="recent"></div></section>
   <section class="wide"><h2>Server log (INFO and above)</h2><div class="scroll" id="log"></div></section>
+  <section class="wide"><h2>Server</h2><div id="version">-</div><div class="muted" id="uptime"></div></section>
 </main>
 <script>
 "use strict";
@@ -169,6 +180,8 @@ function policyText(c) {
   let p = c.policy || "auto";
   if (p === "worker-first" && c.worker_first_from) p += ` from ${bytes(c.worker_first_from)}`;
   if (c.keep_free_here) p += `, ${bytes(c.keep_free_here)} kept free here`;
+  if (c.tensor) p += ", tensor parallel by default";
+  p += c.balance === false ? ", balancer off" : ", balancer on";
   const rules = Object.entries(c.models || {});
   if (rules.length) p += ", " + rules.map(([m, w]) => `${m}: ${w}`).join(", ");
   return p;
@@ -318,7 +331,26 @@ function attachHover(el, ch) {
   svg.addEventListener("mouseleave", () => { tip.style.display = "none"; guide.style.display = "none"; });
 }
 
+// the machines of the newest history sample: memory and GPU load
+let lastMachines = [];
+
+// renderSummary fills the one-line header: memory and GPU load of each
+// machine, requests running and models loaded.
+function renderSummary(st, act) {
+  const parts = lastMachines.map(m => {
+    const name = m.name === "this machine" ? "here" : m.name;
+    const gpu = m.util >= 0 ? `, GPU ${Math.round(m.util)}%` : "";
+    return `<span><b>${esc(name)}</b> ${Math.round(m.used / 1e9)}/${Math.round(m.total / 1e9)} GB${gpu}</span>`;
+  });
+  const running = act.in_flight.length;
+  parts.push(`<span class="${running ? "ok" : "muted"}">${running} running</span>`);
+  parts.push(`<span>${(st.loaded || []).length} loaded</span>`);
+  $("summary").innerHTML = parts.join(` <span class="muted">·</span> `);
+}
+
 function renderCharts(hs) {
+  const newest = hs.samples[hs.samples.length - 1];
+  lastMachines = (newest && newest.machines) || [];
   const from = Date.parse(hs.from), to = Date.parse(hs.to);
   const models = hs.models || [];
   const color = m => modelColors[m] || (modelColors[m] = PALETTE[Object.keys(modelColors).length % PALETTE.length]);
@@ -387,6 +419,7 @@ async function refresh() {
     renderLoaded(st, act);
     renderActivity(act);
     await refreshHistory(false);
+    renderSummary(st, act);
     $("updated").textContent = "updated " + new Date().toLocaleTimeString();
     $("updated").className = "meta";
   } catch (e) {

@@ -67,7 +67,7 @@ sudo iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.
 | `ollama cluster status` | machines, free memory, worker state, where loaded models sit, locations |
 | `ollama cluster ls [filter] [--files]` | every model with parameters, quantization, trained context, capabilities, whether it fits this machine or needs the worker (estimate), and where its files are: the Ollama store or a repository copy |
 | `ollama cluster ps [-v]` | loaded models with memory per machine, context in use, parallel slots, active requests and when they unload; free memory and state of each machine. `-v` adds what each model holds on each GPU and in RAM (weights, MoE experts and their GPU cache, KV cache, compute; RAM pinned for the GPU marked) and the memory of all models together |
-| `ollama cluster policy` | shows or sets where models go: `policy set auto\|spread\|worker-first [--from GB] [--keep-free-here GB]`, `policy tensor on\|off`, `policy model <name> here\|split\|worker\|tensor\|auto` |
+| `ollama cluster policy` | shows or sets where models go: `policy set auto\|spread\|worker-first [--from GB] [--keep-free-here GB]`, `policy tensor on\|off`, `policy balance on\|off`, `policy model <name> here\|pin\|split\|worker\|tensor\|auto` |
 | `ollama cluster tune [<model>]` | shows or sets how one model runs on this machine: drafts, parallel slots, MoE experts in RAM with a GPU cache ([How one model runs here](#how-one-model-runs-here)) |
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |
 | `ollama cluster mv <model>... <location\|store>` | moves the files of rarely used models to another location and leaves links, so they free the fast disk and keep working; `store` brings them back ([Move models to another disk](#move-models-to-another-disk)) |
@@ -94,9 +94,14 @@ The configuration lives in `cluster.json` next to the models (`OLLAMA_MODELS`, o
 | `policy set worker-first --from 30` | models of 30 GB and more go to the worker: the whole model when it fits there (nothing of it here), otherwise split with the worker filled first; smaller models stay here |
 | `policy set <any> --keep-free-here 40` | 40 GB of this machine stay free for other software: a model that does not fit in the rest is split, and the split leaves those 40 GB free |
 | `policy tensor on` | every model without a rule of its own runs with tensor parallelism across both machines (see below); `off` goes back to the policy |
-| `policy model <name> here\|split\|worker\|tensor` | a rule for one model that wins over the policy and over `policy tensor`; `auto` removes it |
+| `policy model <name> here\|pin\|split\|worker\|tensor` | a rule for one model that wins over the policy and over `policy tensor`; `here` is one machine (the balancer may use the idle worker), `pin` this machine only; `auto` removes it |
+| `policy balance on\|off` | the balancer, on by default: while a model here answers requests and the worker computes nothing, a loading model goes whole to the worker when it fits there |
 
 How it reaches llama-server: a model placed only on the worker starts with `--device RPC0[...]`; memory kept free here is passed as a per-device `--fit-target`. llama-server lists worker devices first and fits layers from the last device, so this machine is filled up to its target and the worker takes the rest. The worker serves several models at once (see [Several models on the worker](#several-models-on-the-worker)); when all its slots hold a model, a model that would go there loads here as under `auto`. `ollama cluster ps` and the `/cluster` page show `worker` for a model with nothing on this machine.
+
+### Balancer
+
+When a model on this machine is answering requests and the worker computes nothing, a model that loads at that moment goes whole to the worker if it fits there (one RPC slot, the model plus 1 GiB, 90% of the free memory). Otherwise it would share the busy GPU here, or with tensor parallelism wait for it at every layer: on 2026-12-09 `qwen3.8:27b` ran tensor parallel next to a busy `qwen4` at about 10 tok/s. The balancer moves models with the rules `here`, `auto` and `tensor` and models without a rule; `pin`, `split` and `worker` are kept, as are `cluster_split` and `cluster_tensor` in a request and models of unknown size. A model that is already loaded stays where it is until it unloads. "Busy" means Ollama has a request running on the model; GPU jobs outside Ollama are not seen. Turn it off with `ollama cluster policy balance off`; pin a model to this machine with `ollama cluster policy model <name> pin`. The server log says `balancing: this machine is busy, loading model on the idle cluster worker`.
 
 ### Tensor parallelism
 

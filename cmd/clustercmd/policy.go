@@ -87,8 +87,38 @@ func policyCmd() *cobra.Command {
 		},
 	}
 
+	balance := &cobra.Command{
+		Use:   "balance on|off",
+		Short: "Load a model on the idle worker while this machine is busy",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var on bool
+			switch args[0] {
+			case "on":
+				on = true
+			case "off":
+			default:
+				return fmt.Errorf("balance: %q is not on or off", args[0])
+			}
+			m, err := clusterMain(cmd)
+			if err != nil {
+				return err
+			}
+			cfg := m.config()
+			cfg.Balance = nil // on is the default
+			if !on {
+				cfg.Balance = &on
+			}
+			if err := m.api.saveConfig(cmd.Context(), cfg); err != nil {
+				return err
+			}
+			printPolicy(cfg)
+			return nil
+		},
+	}
+
 	model := &cobra.Command{
-		Use:   "model <name> here|split|worker|tensor|auto",
+		Use:   "model <name> here|pin|split|worker|tensor|auto",
 		Short: "Fix where one model goes (auto removes the rule)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -98,7 +128,7 @@ func policyCmd() *cobra.Command {
 			}
 			name, place := args[0], args[1]
 			if !cluster.ValidPlacement(place) {
-				return fmt.Errorf("placement must be %s, %s, %s, %s or %s", cluster.PlaceHere, cluster.PlaceSplit, cluster.PlaceWorker, cluster.PlaceTensor, cluster.PlaceAuto)
+				return fmt.Errorf("placement must be %s", cluster.PlacementNames)
 			}
 			cfg := m.config()
 			models := make(map[string]string, len(cfg.Models)+1)
@@ -122,7 +152,7 @@ func policyCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(set, tensor, model)
+	cmd.AddCommand(set, tensor, balance, model)
 	return cmd
 }
 
@@ -166,6 +196,9 @@ func policySummary(c *cluster.Config) string {
 	if c.Tensor {
 		s += "; tensor parallel by default"
 	}
+	if !c.Balancing() {
+		s += "; balancer off"
+	}
 	if n := len(c.Models); n > 0 {
 		s += fmt.Sprintf("; %d model rule(s)", n)
 	}
@@ -183,6 +216,12 @@ func printPolicy(c *cluster.Config) {
 		fmt.Println("one machine. The model takes a slot of the worker even when it fits here.")
 		fmt.Println("While all slots of the worker hold a model, or half of the model does not fit")
 		fmt.Println("on one of the machines, the policy above decides.")
+	}
+	if c.Balancing() {
+		fmt.Println("\nBalancer on: while a model here answers requests and the worker computes")
+		fmt.Println("nothing, a model that loads then goes whole to the worker when it fits there")
+		fmt.Println("(rules here, auto, tensor and the policy; pin, split and worker are kept).")
+		fmt.Println("Loaded models stay where they are. 'ollama cluster policy balance off' stops it.")
 	}
 	if c.Policy == cluster.PolicyWorkerFirst {
 		fmt.Println("\nA model that fits on the worker loads there only; a larger one is split")
@@ -213,7 +252,9 @@ func printPolicy(c *cluster.Config) {
 func placementText(p string) string {
 	switch p {
 	case cluster.PlaceHere:
-		return "here: this machine only"
+		return "here: one machine, this one; the idle worker while this one is busy"
+	case cluster.PlacePin:
+		return "pin: this machine only"
 	case cluster.PlaceSplit:
 		return "split: across this machine and the worker"
 	case cluster.PlaceWorker:

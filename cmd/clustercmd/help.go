@@ -297,7 +297,8 @@ fit here. The model takes the worker; while the worker holds another model, or
 half of the model does not fit on one machine, the policy decides.
 
 Rules for single models win over the policy and over tensor parallelism:
-  here    this machine only
+  here    one machine: this one, or the idle worker while this one is busy
+  pin     this machine only, never moved by the balancer
   split   across this machine and the worker, by layers
   worker  as worker-first, for this model
   tensor  tensor parallel across both machines, for this model
@@ -305,7 +306,15 @@ Rules for single models win over the policy and over tensor parallelism:
 
 The worker serves up to max_slots models at once (3 by default), each on an
 RPC server of its own, also several with tensor parallelism. When all of them
-hold a model, a model that would go there loads here as under auto. A request with "cluster_split": true or false
+hold a model, a model that would go there loads here as under auto.
+
+The balancer ('ollama cluster policy balance on|off', on by default): while a
+model here answers requests and the worker computes nothing, a model that
+loads goes whole to the worker when it fits there, so it does not share the
+busy GPU here. It applies to the rules here, auto and tensor and to the
+policy; pin, split and worker are kept, and loaded models stay where they are.
+
+A request with "cluster_split": true or false
 in its options still forces a split or this machine, and "cluster_tensor":
 true or false forces or forbids tensor parallelism.`,
 		example: `  ollama cluster policy
@@ -314,6 +323,8 @@ true or false forces or forbids tensor parallelism.`,
   ollama cluster policy model gpt-oss:120b worker
   ollama cluster policy model qwen3.8:27b tensor
   ollama cluster policy tensor on
+  ollama cluster policy balance off
+  ollama cluster policy model whittle-ternary:convert-tq2 pin
   ollama cluster policy model qwen3.8:27b auto`,
 	},
 	"tune": {
@@ -353,6 +364,17 @@ the rule 'tensor' of single models.`,
 		example: `  ollama cluster policy tensor on
   ollama cluster policy tensor off`,
 	},
+	"policy balance": {
+		long: `Turn the balancer on (the default) or off. While a model on this machine
+answers requests and the worker computes nothing, a model that loads goes
+whole to the worker when it fits there, instead of sharing the busy GPU here
+(or, with tensor parallelism, waiting for it at every layer). It moves models
+with the rules here, auto and tensor and those without a rule; pin, split and
+worker are kept, and so are the options cluster_split and cluster_tensor of
+a request. Models already loaded stay where they are.`,
+		example: `  ollama cluster policy balance on
+  ollama cluster policy balance off`,
+	},
 	"policy set": {
 		long: `Set the policy for all models: auto, spread or worker-first.
 --from (worker-first) and --keep-free-here are in GB; a flag left out keeps
@@ -363,10 +385,13 @@ its current value, 0 turns it off.`,
   ollama cluster policy set auto --keep-free-here 0`,
 	},
 	"policy model": {
-		long: `Fix where one model goes: here, split, worker or tensor; auto removes the rule.
+		long: `Fix where one model goes: here, pin, split, worker or tensor; auto removes the rule.
+here is one machine (the balancer may load it on the idle worker while this
+machine is busy); pin is this machine only.
 Use the name as 'ollama ls' shows it ("name" and "name:latest" are the same).`,
 		example: `  ollama cluster policy model gpt-oss:120b worker
   ollama cluster policy model llama3.1:8b here
+  ollama cluster policy model whittle-ternary:convert-tq2 pin
   ollama cluster policy model qwen3.8:27b tensor
   ollama cluster policy model gpt-oss:120b auto`,
 	},
