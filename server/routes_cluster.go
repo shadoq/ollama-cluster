@@ -88,6 +88,7 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 	}
 
 	resp.Workers = append(resp.Workers, cachedWorkerChecks(c.Request.Context(), cfg)...)
+	resp.Warnings = clusterWarnings(cfg, resp.Workers, cluster.Recorder.Snapshot())
 
 	if s.sched == nil {
 		c.JSON(http.StatusOK, resp)
@@ -547,6 +548,8 @@ func clusterActivityMiddleware() gin.HandlerFunc {
 				io.Closer
 			}{io.MultiReader(bytes.NewReader(prefix), rest), c.Request.Body}
 		}
+		// the scheduler marks the time the request waits for its model
+		c.Request = c.Request.WithContext(cluster.WithRequestID(c.Request.Context(), id))
 		tw := &tailWriter{ResponseWriter: c.Writer}
 		c.Writer = tw
 		// recorded also when the handler panics (e.g. an aborted proxy copy)

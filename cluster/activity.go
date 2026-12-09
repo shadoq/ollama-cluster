@@ -21,6 +21,8 @@ type Activity struct {
 	done     []Request // finished requests of the last day, oldest first
 	samples  []Sample  // load every few seconds, oldest first
 	log      []LogEntry
+	loads    []LoadEvent // model loads, oldest first
+	nextLoad uint64
 	total    int
 	errors   int
 	byModel  map[string]int
@@ -38,6 +40,12 @@ type Request struct {
 	Duration time.Duration `json:"duration"`
 	Bytes    int           `json:"bytes,omitempty"`
 	Tokens
+
+	// Waiting is set while the request waits for its model: in the queue of
+	// the scheduler or for the model to load. Queued is how long it waited.
+	Waiting bool          `json:"waiting,omitempty"`
+	Queued  time.Duration `json:"queued,omitempty"`
+	waitAt  time.Time
 }
 
 // Tokens are the token counts a generation response reports. GenDuration is
@@ -67,11 +75,13 @@ type ActivityResponse struct {
 	InFlight  []Request      `json:"in_flight"`
 	Recent    []Request      `json:"recent"`
 	Log       []LogEntry     `json:"log"`
+	Loads     []LoadEvent    `json:"loads"`
 }
 
 const (
 	keepRequests = 200 // shown as the last requests
 	keepLog      = 300
+	keepLoads    = 200
 	keepDone     = 50000
 	keepHistory  = 48 * time.Hour
 
@@ -141,6 +151,10 @@ func (a *Activity) End(id uint64, status, bytes int, t Tokens) {
 	r.Bytes = max(bytes, 0)
 	r.Duration = time.Since(r.Start)
 	r.Tokens = t
+	if r.Waiting {
+		r.Waiting = false
+		r.Queued += time.Since(r.waitAt)
+	}
 	a.total++
 	if status >= 500 {
 		a.errors++
@@ -206,6 +220,9 @@ func (a *Activity) Snapshot() ActivityResponse {
 	for _, r := range a.inFlight {
 		c := *r
 		c.Duration = now.Sub(c.Start)
+		if c.Waiting {
+			c.Queued += now.Sub(c.waitAt)
+		}
 		resp.InFlight = append(resp.InFlight, c)
 	}
 	sort.Slice(resp.InFlight, func(i, j int) bool { return resp.InFlight[i].Start.Before(resp.InFlight[j].Start) })
@@ -214,6 +231,14 @@ func (a *Activity) Snapshot() ActivityResponse {
 	}
 	for i := len(a.log) - 1; i >= 0; i-- {
 		resp.Log = append(resp.Log, a.log[i])
+	}
+	resp.Loads = make([]LoadEvent, 0, len(a.loads))
+	for i := len(a.loads) - 1; i >= 0; i-- {
+		l := a.loads[i]
+		if l.Running {
+			l.Duration = now.Sub(l.Start)
+		}
+		resp.Loads = append(resp.Loads, l)
 	}
 	return resp
 }

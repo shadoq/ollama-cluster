@@ -628,6 +628,7 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 		}
 	}
 	st.GPU = cluster.ReadGPU(context.Background())
+	st.CPU = cluster.ReadCPU()
 	return st
 }
 

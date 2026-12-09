@@ -291,6 +291,9 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	}
 
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	reqID := cluster.RequestID(ctx)
+	cluster.Recorder.Wait(reqID, true)
+	defer cluster.Recorder.Wait(reqID, false)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:

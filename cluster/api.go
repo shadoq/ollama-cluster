@@ -23,6 +23,18 @@ type StatusResponse struct {
 
 	// System is the memory of this machine.
 	System *RAM `json:"system,omitempty"`
+
+	// Warnings are problems the server can see on its own, a light
+	// 'ollama cluster doctor' (no checks that need SSH to the workers).
+	Warnings []Warning `json:"warnings"`
+}
+
+// Warning is one problem shown on the /cluster page.
+type Warning struct {
+	// Level is "warn" or "bad".
+	Level string `json:"level"`
+	Text  string `json:"text"`
+	Fix   string `json:"fix,omitempty"`
 }
 
 // RAM is the system memory of this machine.

@@ -72,7 +72,9 @@ type Scheduler struct {
 	// one model at a time but new requests to models that already loaded can
 	// happen in parallel
 	activeLoading llm.LlamaServer
-	loaded        map[string]*runnerRef
+	// activeLoad is the entry of activeLoading in the loads of the /cluster page
+	activeLoad uint64
+	loaded     map[string]*runnerRef
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
@@ -577,6 +579,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	var placementWhy string
+	var predictedVRAM uint64
 
 	if llama == nil {
 		var err error
@@ -600,8 +604,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			predicted := llm.PredictServerVRAMWithOptions(req.model.ModelPath, f, predictedCtx, req.opts)
-			loadGpus, launchOpts = selectModelPlacement(req.model.ShortName, systemInfo, gpus, predicted, s.reclaimableLocked(gpus), placementOptions(req.model.ShortName, f, req.opts), s.clusterLoadLocked())
+			loadGpus, launchOpts, placementWhy = selectModelPlacement(req.model.ShortName, systemInfo, gpus, predicted, s.reclaimableLocked(gpus), placementOptions(req.model.ShortName, f, req.opts), s.clusterLoadLocked())
+			predictedVRAM = predicted
 			if err := clusterFitError(req.model.ShortName, systemInfo, gpus, loadGpus, predicted, len(s.loaded), launchOpts); err != nil {
+				recordFailedLoad(req.model.ShortName, loadGpus, launchOpts, placementWhy, predicted, err)
 				req.errCh <- err
 				s.loadedMu.Unlock()
 				return false
@@ -662,12 +668,23 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
+			recordFailedLoad(req.model.ShortName, loadGpus, launchOpts, placementWhy, predictedVRAM, err)
 			req.errCh <- err
 			s.loadedMu.Unlock()
 			return false
 		}
 
 		s.activeLoading = llama
+		where := placementName(loadGpus, launchOpts)
+		if req.model.IsMLX() {
+			where, placementWhy = "mlx", "MLX model, this machine"
+		}
+		s.activeLoad = cluster.Recorder.LoadBegin(cluster.LoadEvent{
+			Model:     loadName(req.model.ShortName),
+			Placement: where,
+			Reason:    placementWhy,
+			Predicted: predictedVRAM,
+		})
 	} else {
 		wantPath := req.model.ModelPath
 		if wantPath == "" {
@@ -677,6 +694,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			panic(fmt.Errorf("attempting to load different model after eviction (original %v new %v)", s.activeLoading.ModelPath(), wantPath))
 		}
 	}
+	loadEvent := s.activeLoad
 
 	s.loadedMu.Unlock()
 
@@ -703,6 +721,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
+				cluster.Recorder.LoadEnd(loadEvent, err)
 				s.activeLoading.Close()
 				s.activeLoading = nil
 				req.errCh <- err
@@ -712,6 +731,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
+		cluster.Recorder.LoadEnd(loadEvent, err)
 		s.activeLoading.Close()
 		s.activeLoading = nil
 
@@ -816,12 +836,15 @@ iGPUScan:
 	go func() {
 		defer runner.refMu.Unlock()
 		if err = llama.WaitUntilRunning(req.ctx); err != nil {
+			cluster.Recorder.LoadEnd(loadEvent, err)
 			slog.Error("error loading llama server", "error", err)
 			req.errCh <- err
 			slog.Debug("triggering expiration for failed load", "runner", runner)
 			s.expiredCh <- runner
 			return
 		}
+		cluster.Recorder.LoadContext(loadEvent, llama.ContextLength())
+		cluster.Recorder.LoadEnd(loadEvent, nil)
 		slog.Debug("finished setting up", "runner", runner)
 		if runner.pid < 0 {
 			runner.pid = llama.Pid()

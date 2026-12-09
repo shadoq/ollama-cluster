@@ -2,6 +2,7 @@ package server
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -26,7 +27,7 @@ func TestBalanceToIdleWorker(t *testing.T) {
 	busyHere := clusterLoad{localBusy: "qwen4:latest"}
 	place := func(model string, size uint64, opts api.Options, load clusterLoad) []ml.DeviceInfo {
 		t.Helper()
-		gpus, _ := placeOnCluster(model, sys, local, remote, size, 0, opts, load)
+		gpus, _ := placeOnCluster(model, sys, local, remote, size, 0, opts, load, nil)
 		return gpus
 	}
 	opts := api.DefaultOptions()
@@ -46,6 +47,14 @@ func TestBalanceToIdleWorker(t *testing.T) {
 		if gpus := place(m, 20*format.GigaByte, opts, busyHere); !onWorker(gpus) || len(gpus) != 1 {
 			t.Fatalf("%s: busy machine, idle worker: want the worker alone, got %v", m, gpus)
 		}
+	}
+
+	var why string
+	if gpus, _ := placeOnCluster("here-model", sys, local, remote, 20*format.GigaByte, 0, opts, busyHere, &why); !onWorker(gpus) || !strings.HasPrefix(why, "balancer: qwen4:latest computes here") {
+		t.Fatalf("balanced load: %v, why %q", gpus, why)
+	}
+	if _, _ = placeOnCluster("pinned", sys, local, remote, 20*format.GigaByte, 0, opts, busyHere, &why); why != "placement rule pin" {
+		t.Fatalf("pinned: why %q", why)
 	}
 
 	// pin and split rules are kept
@@ -68,7 +77,7 @@ func TestBalanceToIdleWorker(t *testing.T) {
 	}
 	noSlot := []ml.DeviceInfo{remote[0]}
 	noSlot[0].FreeMemory = 0
-	if gpus, _ := placeOnCluster("here-model", sys, local, noSlot, 20*format.GigaByte, 0, opts, busyHere); onWorker(gpus) {
+	if gpus, _ := placeOnCluster("here-model", sys, local, noSlot, 20*format.GigaByte, 0, opts, busyHere, nil); onWorker(gpus) {
 		t.Fatalf("worker without a free slot used: %v", gpus)
 	}
 
@@ -115,5 +124,28 @@ func TestClusterLoadLocked(t *testing.T) {
 	s.loaded = map[string]*runnerRef{"t": ref("t", 1, here, worker)}
 	if load := s.clusterLoadLocked(); load.localBusy != "t" || load.workerBusy != "t" {
 		t.Fatalf("tensor model: load = %+v", load)
+	}
+}
+
+func TestPlacementName(t *testing.T) {
+	here := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}}
+	worker := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "w", Library: cluster.RemoteLibrary}}
+	on := true
+	var tensor api.Options
+	tensor.ClusterTensor = &on
+	for _, c := range []struct {
+		gpus []ml.DeviceInfo
+		opts api.Options
+		want string
+	}{
+		{nil, api.Options{}, "cpu"},
+		{[]ml.DeviceInfo{here}, api.Options{}, "here"},
+		{[]ml.DeviceInfo{worker}, api.Options{}, "worker"},
+		{[]ml.DeviceInfo{here, worker}, api.Options{}, "split"},
+		{[]ml.DeviceInfo{here, worker}, tensor, "tensor"},
+	} {
+		if got := placementName(c.gpus, c.opts); got != c.want {
+			t.Errorf("placementName(%v) = %s, want %s", c.gpus, got, c.want)
+		}
 	}
 }

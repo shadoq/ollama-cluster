@@ -14,6 +14,7 @@ import (
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
+	typesmodel "github.com/ollama/ollama/types/model"
 )
 
 // clusterLocalFitPercent is how much of the local memory a model may use
@@ -74,16 +75,23 @@ func (s *Scheduler) clusterLoadLocked() clusterLoad {
 
 // selectModelPlacement is selectLlamaServerPlacementWithReclaim for a named
 // model, so placement rules for single models apply.
-func selectModelPlacement(model string, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options, load clusterLoad) ([]ml.DeviceInfo, api.Options) {
+// It also says why, for the loads shown on the /cluster page.
+func selectModelPlacement(model string, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options, load clusterLoad) ([]ml.DeviceInfo, api.Options, string) {
 	if local, remote := cluster.SplitDevices(gpus); len(remote) > 0 {
-		return placeOnCluster(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts, load)
+		var why string
+		selected, launchOpts := placeOnCluster(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts, load, &why)
+		return selected, launchOpts, why
 	}
 	selected, launchOpts := selectLlamaServerPlacementWithReclaim(systemInfo, gpus, predictedVRAM, reclaimable, opts)
 	// memory kept free here holds also while no worker is usable
 	if cfg, err := cluster.LoadConfig(); err == nil && cfg.KeepFreeHere > 0 && len(cfg.ActiveWorkers()) > 0 && opts.NumGPU != 0 {
 		selected = withFitMargin(selected, cfg.KeepFreeHere)
 	}
-	return selected, launchOpts
+	why := "no cluster worker usable"
+	if opts.NumGPU == 0 {
+		why = "num_gpu 0: on the CPU"
+	}
+	return selected, launchOpts, why
 }
 
 // workersOnly reports whether a placement uses cluster workers and no device
@@ -105,33 +113,39 @@ const workerMargin = 1024 * format.MebiByte
 // keep memory free on this machine, send models from a size up to the worker
 // first (worker-first) and fix the placement of single models.
 func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
-	return placeOnCluster(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts, clusterLoad{})
+	return placeOnCluster(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts, clusterLoad{}, nil)
 }
 
 // placeOnCluster is selectClusterPlacement knowing what the loaded models are
 // doing: while a model here answers requests and the worker is idle, the
 // balancer loads a model that fits on the worker there whole (see
-// balanceToWorker).
-func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options, load clusterLoad) ([]ml.DeviceInfo, api.Options) {
+// balanceToWorker). The reason for the placement goes to why, if not nil.
+func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options, load clusterLoad, why *string) ([]ml.DeviceInfo, api.Options) {
 	cfg, err := cluster.LoadConfig()
 	if err != nil {
 		cfg = &cluster.Config{}
 	}
 	keepFree := cfg.KeepFreeHere
+	because := func(reason string) {
+		if why != nil {
+			*why = reason
+		}
+	}
 
 	localOnly := func(reason string) ([]ml.DeviceInfo, api.Options) {
+		because(reason)
 		slog.Debug("keeping model on this machine", "model", model, "reason", reason)
 		gpus, launchOpts := selectLlamaServerPlacementWithReclaim(systemInfo, local, predictedVRAM, 0, opts)
 		return withFitMargin(gpus, keepFree), launchOpts
 	}
 
 	if opts.NumGPU == 0 || opts.MainGPU != nil {
-		return localOnly("explicit num_gpu or main_gpu")
+		return localOnly("num_gpu or main_gpu in the request")
 	}
 
 	split := opts.ClusterSplit
 	if split != nil && !*split {
-		return localOnly("cluster_split=false")
+		return localOnly("cluster_split=false in the request")
 	}
 
 	place := cfg.Placement(model, predictedVRAM)
@@ -152,11 +166,12 @@ func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.D
 	}
 	if !forced && cfg.Balancing() {
 		if selected, launchOpts, ok := balanceToWorker(model, place, local, remote, predictedVRAM, opts, load); ok {
+			because(fmt.Sprintf("balancer: %s computes here, worker idle (would be %s)", load.localBusy, place))
 			return selected, launchOpts
 		}
 	}
 	if place == cluster.PlaceHere {
-		return localOnly("placement rule")
+		return localOnly("placement rule here")
 	}
 
 	group := bestLocalGroup(systemInfo, local)
@@ -175,8 +190,15 @@ func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.D
 				"local_available", format.HumanBytes2(free),
 				"worker_available", format.HumanBytes2(selected[len(selected)-1].FreeMemory))
 			logSelectedGPUGroup(append(local, remote...), selected)
+			because("tensor parallel: half of the model on each machine")
 			return selected, launchOpts
 		}
+		tensorWhy := "no tensor parallel: " + reason + "; "
+		defer func() {
+			if why != nil {
+				*why = tensorWhy + *why
+			}
+		}()
 		slog.Info("tensor parallelism not possible, placing the model by the policy", "model", model, "reason", reason)
 		place = cfg.PolicyPlacement(predictedVRAM)
 		if split != nil {
@@ -184,7 +206,7 @@ func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.D
 		}
 	}
 	if place == cluster.PlaceAuto && (predictedVRAM == 0 || predictedVRAM <= capacity*clusterLocalFitPercent/100) {
-		return localOnly("fits on this machine")
+		return localOnly(fmt.Sprintf("fits on this machine (%s of %s)", format.HumanBytes2(predictedVRAM), format.HumanBytes2(capacity)))
 	}
 
 	var workers []ml.DeviceInfo
@@ -196,7 +218,7 @@ func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.D
 		}
 	}
 	if len(workers) == 0 {
-		return localOnly("cluster workers busy")
+		return localOnly("all slots of the workers hold a model")
 	}
 
 	launchOpts := opts
@@ -207,6 +229,7 @@ func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.D
 			"predicted", format.HumanBytes2(predictedVRAM),
 			"workers_available", format.HumanBytes2(workersFree))
 		logSelectedGPUGroup(append(local, remote...), workers)
+		because("rule or policy worker: fits on the worker")
 		return slices.Clone(workers), launchOpts
 	}
 
@@ -235,6 +258,14 @@ func placeOnCluster(model string, systemInfo ml.SystemInfo, local, remote []ml.D
 		"workers_available", format.HumanBytes2(workersFree),
 		"placement", place)
 	logSelectedGPUGroup(append(local, remote...), selected)
+	switch {
+	case place == cluster.PlaceWorker:
+		because("rule or policy worker: too large for the worker, worker filled first")
+	case place == cluster.PlaceSplit:
+		because("rule, policy or cluster_split: split")
+	default:
+		because(fmt.Sprintf("does not fit on this machine (%s, %s available)", format.HumanBytes2(predictedVRAM), format.HumanBytes2(capacity)))
+	}
 	return selected, launchOpts
 }
 
@@ -515,4 +546,40 @@ func (s *Scheduler) watchWorkerFallback(runner *runnerRef, gpus []ml.DeviceInfo)
 			}
 		}
 	}()
+}
+
+// placementName is where a model with these devices runs, for the loads on
+// the /cluster page: here, worker, split, tensor or cpu.
+func placementName(gpus []ml.DeviceInfo, opts api.Options) string {
+	local, remote := cluster.SplitDevices(gpus)
+	switch {
+	case len(local) == 0 && len(remote) == 0:
+		return "cpu"
+	case len(remote) == 0:
+		return "here"
+	case len(local) == 0:
+		return "worker"
+	case opts.ClusterTensor != nil && *opts.ClusterTensor:
+		return "tensor"
+	}
+	return "split"
+}
+
+// loadName is the model name as the page shows it.
+func loadName(name string) string {
+	if n := typesmodel.ParseName(name); n.IsValid() {
+		return n.DisplayShortest()
+	}
+	return name
+}
+
+// recordFailedLoad records a load that failed before llama-server started.
+func recordFailedLoad(name string, gpus []ml.DeviceInfo, opts api.Options, why string, predicted uint64, err error) {
+	id := cluster.Recorder.LoadBegin(cluster.LoadEvent{
+		Model:     loadName(name),
+		Placement: placementName(gpus, opts),
+		Reason:    why,
+		Predicted: predicted,
+	})
+	cluster.Recorder.LoadEnd(id, err)
 }

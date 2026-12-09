@@ -16,8 +16,20 @@ type Sample struct {
 	// ones with a model by model.
 	InFlight int            `json:"in_flight"`
 	Active   map[string]int `json:"active,omitempty"`
+	// Waiting is how many of them wait for their model (queue or load).
+	Waiting int `json:"waiting,omitempty"`
 	// Loaded is the memory each loaded model takes.
 	Loaded map[string]uint64 `json:"loaded,omitempty"`
+	// Link is the traffic on the direct link to the workers, nil when it
+	// is unknown.
+	Link *LinkSample `json:"link,omitempty"`
+}
+
+// LinkSample is the traffic on the link to the workers in bytes per second,
+// as this machine sees it (received from and sent to the workers).
+type LinkSample struct {
+	Rx float64 `json:"rx"`
+	Tx float64 `json:"tx"`
 }
 
 // MachineSample is the memory and GPU load of one machine. Util is -1 when
@@ -29,6 +41,8 @@ type MachineSample struct {
 	Util  float64 `json:"util"`
 	Temp  float64 `json:"temp,omitempty"`
 	Power float64 `json:"power,omitempty"`
+	// CPU is the CPU load of the machine in percent, -1 when unknown.
+	CPU float64 `json:"cpu"`
 }
 
 // AddSample records a sample.
@@ -87,8 +101,14 @@ type ModelStats struct {
 	PromptTokens int     `json:"prompt_tokens,omitempty"`
 	GenTokens    int     `json:"gen_tokens,omitempty"`
 	TokPerSec    float64 `json:"tok_per_sec,omitempty"`
+	// MaxTokens is the longest request (prompt and generated tokens), how
+	// much of the context it used; AvgQueued the average time requests
+	// waited for the model.
+	MaxTokens int     `json:"max_tokens,omitempty"`
+	AvgQueued float64 `json:"avg_queued,omitempty"`
 
 	seconds   float64
+	queued    float64
 	genTokens int
 	genSec    float64
 }
@@ -156,6 +176,8 @@ func (a *Activity) History(span time.Duration) HistoryResponse {
 			m.Errors++
 		}
 		m.seconds += r.Duration.Seconds()
+		m.queued += r.Queued.Seconds()
+		m.MaxTokens = max(m.MaxTokens, r.PromptTokens+r.GenTokens)
 		m.PromptTokens += r.PromptTokens
 		m.GenTokens += r.GenTokens
 		// speed only from requests that tell their generation time; the
@@ -169,6 +191,7 @@ func (a *Activity) History(span time.Duration) HistoryResponse {
 	for _, b := range resp.Buckets {
 		for _, m := range b.Models {
 			m.AvgSeconds = m.seconds / float64(m.Requests)
+			m.AvgQueued = m.queued / float64(m.Requests)
 			if m.genSec > 0 {
 				m.TokPerSec = float64(m.genTokens) / m.genSec
 			}
@@ -210,12 +233,22 @@ func downsample(samples []Sample, from time.Time, step time.Duration) []Sample {
 			m           MachineSample
 			used, util  float64
 			temp, power float64
+			cpu         float64
 			n, utilN    int
+			cpuN        int
 		}
+		var link LinkSample
+		linkN := 0
 		var order []string
 		accs := map[string]*acc{}
 		for _, s := range cur {
 			merged.InFlight = max(merged.InFlight, s.InFlight)
+			merged.Waiting = max(merged.Waiting, s.Waiting)
+			if s.Link != nil {
+				link.Rx += s.Link.Rx
+				link.Tx += s.Link.Tx
+				linkN++
+			}
 			for k, v := range s.Active {
 				merged.Active[k] = max(merged.Active[k], v)
 			}
@@ -229,6 +262,10 @@ func downsample(samples []Sample, from time.Time, step time.Duration) []Sample {
 				a.n++
 				a.used += float64(m.Used)
 				a.m.Total = m.Total
+				if m.CPU >= 0 {
+					a.cpuN++
+					a.cpu += m.CPU
+				}
 				if m.Util >= 0 {
 					a.utilN++
 					a.util += m.Util
@@ -239,7 +276,10 @@ func downsample(samples []Sample, from time.Time, step time.Duration) []Sample {
 		}
 		for _, name := range order {
 			a := accs[name]
-			m := MachineSample{Name: name, Total: a.m.Total, Used: uint64(a.used / float64(a.n)), Util: -1}
+			m := MachineSample{Name: name, Total: a.m.Total, Used: uint64(a.used / float64(a.n)), Util: -1, CPU: -1}
+			if a.cpuN > 0 {
+				m.CPU = a.cpu / float64(a.cpuN)
+			}
 			if a.utilN > 0 {
 				m.Util = a.util / float64(a.utilN)
 				m.Temp = a.temp / float64(a.utilN)
@@ -249,6 +289,9 @@ func downsample(samples []Sample, from time.Time, step time.Duration) []Sample {
 		}
 		if len(merged.Active) == 0 {
 			merged.Active = nil
+		}
+		if linkN > 0 {
+			merged.Link = &LinkSample{Rx: link.Rx / float64(linkN), Tx: link.Tx / float64(linkN)}
 		}
 		out = append(out, merged)
 		cur = cur[:0]

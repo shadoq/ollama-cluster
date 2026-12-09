@@ -27,6 +27,31 @@ func (s *Server) ClusterHistoryHandler(c *gin.Context) {
 
 var samplerOnce sync.Once
 
+// linkPrev are the link counters of the previous sample.
+var linkPrev struct {
+	at     time.Time
+	rx, tx uint64
+}
+
+// linkRate is the traffic on the link with the local address addr since the
+// previous sample, nil on the first sample or when it cannot be read.
+func linkRate(addr string, now time.Time) *cluster.LinkSample {
+	if addr == "" {
+		return nil
+	}
+	rx, tx, ok := cluster.LinkCounters(addr)
+	if !ok {
+		return nil
+	}
+	prev := linkPrev
+	linkPrev.at, linkPrev.rx, linkPrev.tx = now, rx, tx
+	dt := now.Sub(prev.at).Seconds()
+	if prev.at.IsZero() || dt <= 0 || rx < prev.rx || tx < prev.tx {
+		return nil
+	}
+	return &cluster.LinkSample{Rx: float64(rx-prev.rx) / dt, Tx: float64(tx-prev.tx) / dt}
+}
+
 // startClusterSampler records the load of the cluster every few seconds
 // for the history charts of the /cluster page.
 func (s *Server) startClusterSampler() {
@@ -44,7 +69,7 @@ func (s *Server) startClusterSampler() {
 func (s *Server) clusterSample(ctx context.Context) cluster.Sample {
 	smp := cluster.Sample{T: time.Now()}
 
-	here := cluster.MachineSample{Name: "this machine", Util: -1}
+	here := cluster.MachineSample{Name: "this machine", Util: -1, CPU: cluster.ReadCPU()}
 	if total, avail, ok := cluster.SystemMemory(); ok {
 		here.Total, here.Used = total, total-avail
 	}
@@ -54,10 +79,14 @@ func (s *Server) clusterSample(ctx context.Context) cluster.Sample {
 	smp.Machines = append(smp.Machines, here)
 
 	if cfg, err := cluster.LoadConfig(); err == nil && len(cfg.ActiveWorkers()) > 0 {
+		smp.Link = linkRate(cfg.ActiveWorkers()[0].LocalAddr, smp.T)
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		for _, c := range cluster.CheckWorkers(ctx, cfg) {
-			m := cluster.MachineSample{Name: c.Worker.Label(), Util: -1}
+			m := cluster.MachineSample{Name: c.Worker.Label(), Util: -1, CPU: -1}
 			if c.Status != nil {
+				if c.Status.CPU != 0 {
+					m.CPU = c.Status.CPU
+				}
 				for _, d := range c.Status.Devices {
 					m.Total += d.TotalMemory
 					m.Used += d.TotalMemory - min(d.FreeMemory, d.TotalMemory)
@@ -72,6 +101,7 @@ func (s *Server) clusterSample(ctx context.Context) cluster.Sample {
 	}
 
 	smp.InFlight, smp.Active = cluster.Recorder.InFlightByModel()
+	smp.Waiting = cluster.Recorder.Waiting()
 	if len(smp.Active) == 0 {
 		smp.Active = nil
 	}

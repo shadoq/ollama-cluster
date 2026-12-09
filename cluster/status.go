@@ -63,6 +63,10 @@ type WorkerStatus struct {
 	// GPU is the GPU load of the worker machine (any process, not only RPC).
 	GPU *GPUStats `json:"gpu,omitempty"`
 
+	// CPU is the CPU load of the worker machine in percent; -1 or absent
+	// when unknown (workers before this field).
+	CPU float64 `json:"cpu,omitempty"`
+
 	StartedAt time.Time `json:"started_at"`
 	Restarts  int       `json:"restarts,omitempty"`
 	LastError string    `json:"last_error,omitempty"`

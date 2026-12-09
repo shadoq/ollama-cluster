@@ -51,6 +51,14 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .pill { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 12px; border: 1px solid var(--line); }
 .scroll { max-height: 420px; overflow: auto; }
 .scroll-x { overflow-x: auto; }
+.warning { padding: 6px 10px; border-radius: 6px; margin-bottom: 6px; border: 1px solid var(--line); }
+.warning.bad { border-color: var(--bad); color: var(--text); } .warning.warn { border-color: var(--warn); color: var(--text); }
+.warning .fix { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin-top: 6px; font-size: 13px; }
+.facts > span:nth-child(odd) { color: var(--muted); }
+.slots { margin-top: 6px; font-size: 12.5px; }
+.slots div { display: flex; gap: 8px; }
+.pill.here { border-color: var(--accent); } .pill.worker { border-color: var(--remote); } .pill.tensor, .pill.split { border-color: var(--warn); }
 .log td { padding: 3px 8px 3px 0; }
 .wrap { word-break: break-word; }
 .ranges { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
@@ -82,17 +90,19 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   <span class="right"><span class="meta" id="updated">loading</span><button id="pause">Pause</button></span>
 </header>
 <main>
+  <section class="wide" id="warnbox" hidden><h2>Warnings</h2><div id="warnings"></div></section>
   <section class="wide"><h2>Machines</h2><div class="machines" id="machines"></div></section>
   <section class="wide"><h2>Loaded models</h2><div class="scroll-x" id="loaded"></div></section>
+  <section class="wide"><h2>Model loads: where and why</h2><div class="scroll scroll-x" id="loads"></div></section>
   <section class="wide"><h2>Over time</h2>
     <div class="ranges" id="ranges"></div>
     <div class="charts" id="charts"></div>
   </section>
-  <section><h2>Requests running now</h2><div id="inflight"></div></section>
-  <section><h2>Requests since start</h2><div id="totals"></div></section>
+  <section><h2>Requests running now</h2><div class="scroll-x" id="inflight"></div></section>
+  <section><h2>Requests since start</h2><div class="scroll-x" id="totals"></div></section>
   <section class="wide"><h2>Last requests</h2><div class="scroll" id="recent"></div></section>
   <section class="wide"><h2>Server log (INFO and above)</h2><div class="scroll" id="log"></div></section>
-  <section class="wide"><h2>Server</h2><div id="version">-</div><div class="muted" id="uptime"></div></section>
+  <section class="wide"><h2>Server and policy</h2><div id="version">-</div><div class="muted" id="uptime"></div><div class="scroll-x" id="rules"></div></section>
 </main>
 <script>
 "use strict";
@@ -120,6 +130,17 @@ function ctx(n) {
   return n % 1000 === 0 ? (n / 1000) + "k" : n % 1024 === 0 ? (n / 1024) + "k" : n >= 1000 ? Math.round(n / 1000) + "k" : String(n);
 }
 function time(t) { return new Date(t).toLocaleTimeString(); }
+function tokens(n) { return !n ? "-" : n >= 10000 ? Math.round(n / 1000) + "k" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); }
+function rate(bps) { return bps >= 1e9 ? (bps / 1e9).toFixed(2) + " GB/s" : bps >= 1e6 ? (bps / 1e6).toFixed(1) + " MB/s" : bps >= 1e3 ? (bps / 1e3).toFixed(0) + " kB/s" : Math.round(bps) + " B/s"; }
+function ago(t, now) { return dur((now - Date.parse(t)) * 1e6); }
+function placePill(p) { return `<span class="pill ${esc(p)}">${esc(p)}</span>`; }
+function gpuText(util, temp, power) {
+  if (util == null || util < 0) return "";
+  let t = `GPU ${Math.round(util)}%`;
+  if (temp) t += ` ${Math.round(temp)}°C`;
+  if (power) t += ` ${Math.round(power)} W`;
+  return t;
+}
 function table(head, rows, empty) {
   if (!rows.length) return `<div class="empty">${empty}</div>`;
   const th = head.map(h => `<th class="${h.endsWith("#") ? "num" : ""}">${h.replace(/#$/, "")}</th>`).join("");
@@ -148,9 +169,29 @@ function renderMachines(st) {
     for (const l of st.loaded || []) for (const m of l.devices || []) if (m.name === d.name) models += m.size;
     const other = Math.max(used - models, 0);
     const pct = v => d.total_memory ? (100 * v / d.total_memory).toFixed(1) : 0;
-    let state = "";
+    let state = "", facts = "", slots = "";
+    const fact = (k, v) => v ? `<span>${k}</span><span>${v}</span>` : "";
     if (d.remote) {
       const w = (st.workers || []).find(w => d.name.includes("[" + w.worker.addr + ":"));
+      const ws = w && w.status;
+      if (ws) {
+        const now = Date.now();
+        const g = ws.gpu || {};
+        facts = fact("Load", [gpuText(g.util, g.temperature, g.power), ws.cpu > 0 ? `CPU ${Math.round(ws.cpu)}%` : ""].filter(Boolean).join(", ")) +
+          fact("Ollama", esc(ws.version) + (ws.llama_cpp ? `, llama.cpp ${esc(ws.llama_cpp)}` : "")) +
+          fact("RPC up", ws.started_at && !ws.started_at.startsWith("0001") ? ago(ws.started_at, now) : "") +
+          fact("Restarts", ws.restarts ? `<span class="warn">${ws.restarts}</span>` : "") +
+          fact("Last error", ws.last_error ? `<span class="bad">${esc(ws.last_error)}</span>` : "") +
+          fact("Slots", `${(ws.slots || []).length} running, ${ws.free_slots} free of ${ws.max_slots || "-"}`);
+        const bySlot = {};
+        for (const l of st.loaded || []) for (const e of l.worker_slots || []) bySlot[e] = l.model;
+        slots = (ws.slots || []).map(sl => {
+          const m = bySlot[sl.endpoint];
+          const what = m ? esc(m) : sl.reserved ? `<span class="warn">reserved</span>` : sl.clients ? "client connected" :
+            sl.idle_since && !sl.idle_since.startsWith("0001") ? `<span class="muted">idle for ${ago(sl.idle_since, now)}</span>` : `<span class="muted">idle</span>`;
+          return `<div><span class="mono">#${sl.index} ${esc(sl.endpoint)}</span><span>${what}</span>${sl.link ? `<span class="muted">${esc(sl.link)}</span>` : ""}</div>`;
+        }).join("");
+      }
       if (w) {
         state = !w.usable ? `<span class="bad">not used: ${esc(w.problem)}</span>`
           : w.busy ? `<span class="warn">holds a split model</span>` : `<span class="ok">idle, ready</span>`;
@@ -159,13 +200,15 @@ function renderMachines(st) {
       }
     } else {
       state = `<span class="ok">this machine</span>`;
+      const m = lastMachines.find(m => m.name === "this machine");
+      if (m) facts = fact("Load", [gpuText(m.util, m.temp, m.power), m.cpu >= 0 ? `CPU ${Math.round(m.cpu)}%` : ""].filter(Boolean).join(", "));
     }
     cards.push(`<div class="machine">
       <div class="name">${esc(d.remote ? "Worker " + workerFor(st, d.name) : (d.description || d.name))}</div>
       <div class="muted mono">${esc(d.name)}</div>
       <div class="bar"><span class="${d.remote ? "remote" : "local"}" style="width:${pct(models)}%"></span><span class="other" style="width:${pct(other)}%"></span></div>
       <div>${bytes(free)} free of ${bytes(d.total_memory)} <span class="muted">(models ${bytes(models)}, other ${bytes(other)})</span></div>
-      <div>${state}</div></div>`);
+      <div>${state}</div>${facts ? `<div class="facts">${facts}</div>` : ""}${slots ? `<div class="slots">${slots}</div>` : ""}</div>`);
   }
   for (const w of st.workers || []) {
     if (!w.usable && !(st.devices || []).some(d => d.remote && d.name.includes("[" + w.worker.addr + ":"))) {
@@ -182,9 +225,45 @@ function policyText(c) {
   if (c.keep_free_here) p += `, ${bytes(c.keep_free_here)} kept free here`;
   if (c.tensor) p += ", tensor parallel by default";
   p += c.balance === false ? ", balancer off" : ", balancer on";
-  const rules = Object.entries(c.models || {});
-  if (rules.length) p += ", " + rules.map(([m, w]) => `${m}: ${w}`).join(", ");
   return p;
+}
+
+// renderRules lists the placement rules and run profiles of single models.
+function renderRules(c) {
+  const names = [...new Set([...Object.keys(c.models || {}), ...Object.keys(c.tuning || {})])].sort();
+  const rows = names.map(n => {
+    const rule = (c.models || {})[n];
+    const t = (c.tuning || {})[n] || {};
+    const prof = [];
+    if (t.draft != null) prof.push(t.draft === 0 ? "draft off" : `draft ${t.draft}`);
+    if (t.parallel) prof.push(`parallel ${t.parallel}`);
+    if (t.cpu_moe) prof.push("MoE experts in RAM" + (t.moe_cache_mib ? `, GPU cache ${t.moe_cache_mib} MiB` : ""));
+    let measured = "-";
+    if (t.tuned) {
+      const r = t.tuned;
+      measured = [r.tg ? `tg ${r.tg.toFixed(1)}` + (r.base_tg ? ` <span class="muted">(was ${r.base_tg.toFixed(1)})</span>` : "") : "", r.place ? `in ${esc(r.place)}` : "", r.at ? `<span class="muted">${new Date(r.at).toLocaleDateString()}</span>` : ""].filter(Boolean).join(", ");
+    }
+    return `<tr><td class="wrap">${esc(n)}</td><td>${rule ? placePill(rule) : `<span class="muted">policy</span>`}</td><td>${esc(prof.join(", ")) || `<span class="muted">-</span>`}</td><td>${measured}</td></tr>`;
+  });
+  $("rules").innerHTML = rows.length ? `<h3 style="font-size:13px;margin:12px 0 4px">Model rules and profiles</h3>` + table(["Model", "Rule", "Profile", "Measured (tok/s)"], rows, "") : "";
+}
+
+// renderWarnings shows what the server sees wrong, on top.
+function renderWarnings(st) {
+  const w = st.warnings || [];
+  $("warnbox").hidden = !w.length;
+  $("warnings").innerHTML = w.map(x => `<div class="warning ${esc(x.level)}"><span class="${esc(x.level)}">${x.level === "bad" ? "✖" : "▲"}</span> ${esc(x.text)}${x.fix ? `<div class="fix">${esc(x.fix)}</div>` : ""}</div>`).join("");
+}
+
+// renderLoads lists the last model loads: where the scheduler put the model,
+// why, and how long the load took.
+function renderLoads(act) {
+  const rows = (act.loads || []).slice(0, 100).map(l => {
+    const res = l.running ? `<span class="warn">loading ${dur(l.duration)}</span>` : l.error ? `<span class="bad">${esc(l.error)}</span>` : `<span class="ok">ok</span>`;
+    return `<tr><td class="mono">${time(l.start)}</td><td class="wrap">${esc(l.model)}</td><td>${placePill(l.placement)}</td><td class="wrap">${esc(l.reason || "-")}</td>
+      <td class="num">${l.predicted ? bytes(l.predicted) : "-"}</td><td class="num">${ctx(l.context)}</td><td class="num">${l.running ? "-" : dur(l.duration)}</td><td class="wrap">${res}</td></tr>`;
+  });
+  $("loads").innerHTML = table(["Time", "Model", "Where", "Why", "Predicted#", "Context#", "Load time#", "Result"], rows, "No model loaded since the server started.");
 }
 
 function renderLoaded(st, act) {
@@ -204,26 +283,38 @@ function renderLoaded(st, act) {
       until = left > 0 ? "in " + dur(left * 1e6) : "now";
     }
     const c = l.train_context && l.train_context !== l.context ? `${ctx(l.context)} <span class="muted">of ${ctx(l.train_context)}</span>` : ctx(l.context);
+    // the longest request in the chart range, against the context of one slot
+    const base = l.model.replace(/:latest$/, "");
+    const longest = Math.max(maxTokens[l.model] || 0, maxTokens[base] || 0, maxTokens[base + ":latest"] || 0);
+    const slotCtx = l.context / Math.max(l.parallel || 1, 1);
+    const used = longest ? `${tokens(longest)} <span class="muted">${slotCtx ? Math.round(100 * longest / slotCtx) + "%" : ""}</span>` : "-";
+    const loads = (act.loads || []).filter(e => e.model === l.model && !e.error).length;
     return `<tr><td class="wrap">${esc(l.model)}</td><td class="num">${bytes(l.size || (l.devices || []).reduce((a, d) => a + d.size, 0))}</td>
-      <td>${where}</td><td class="num">${c}</td><td class="num">${l.parallel || "-"}</td><td class="num">${l.active}</td><td>${until}</td></tr>`;
+      <td>${where}</td><td class="num">${c}</td><td class="num">${used}</td><td class="num">${l.parallel || "-"}</td><td class="num">${l.active}</td><td class="num">${loads || "-"}</td><td>${until}</td></tr>`;
   });
-  $("loaded").innerHTML = table(["Model", "Memory#", "Where", "Context#", "Slots#", "Active#", "Unloads"], rows, "No model is loaded.");
+  $("loaded").innerHTML = table(["Model", "Memory#", "Where", "Context#", "Longest request#", "Slots#", "Active#", "Loads#", "Unloads"], rows, "No model is loaded.") +
+    (rows.length ? `<div class="muted" style="font-size:12px;margin-top:4px">Longest request: prompt and answer tokens of the longest request in the chart range, against the context of one slot. Loads: loads in the last ${(act.loads || []).length} recorded.</div>` : "");
 }
 
 function renderActivity(act) {
-  $("inflight").innerHTML = table(["Model", "Path", "Client", "Running#"],
-    act.in_flight.map(r => `<tr><td class="wrap">${esc(r.model || "-")}</td><td class="mono">${esc(r.method)} ${esc(r.path)}</td><td class="mono">${esc(r.client)}</td><td class="num">${dur(r.duration)}</td></tr>`),
+  $("inflight").innerHTML = table(["Model", "Path", "Client", "State", "Running#"],
+    act.in_flight.map(r => {
+      const state = r.waiting ? `<span class="warn">waiting for the model ${dur(r.queued)}</span>` : r.queued > 1e9 ? `running <span class="muted">(waited ${dur(r.queued)})</span>` : "running";
+      return `<tr><td class="wrap">${esc(r.model || "-")}</td><td class="mono">${esc(r.method)} ${esc(r.path)}</td><td class="mono">${esc(r.client)}</td><td>${state}</td><td class="num">${dur(r.duration)}</td></tr>`;
+    }),
     "Nothing is running.");
 
   const models = Object.entries(act.by_model || {}).sort((a, b) => b[1] - a[1]);
   $("totals").innerHTML = `<div>${act.total} finished, <span class="${act.errors ? "bad" : "muted"}">${act.errors} with a server error</span></div>` +
     table(["Model", "Requests#"], models.map(([m, n]) => `<tr><td class="wrap">${esc(m)}</td><td class="num">${n}</td></tr>`), "No requests with a model yet.");
 
-  $("recent").innerHTML = table(["Time", "Model", "Path", "Client", "Status#", "Duration#", "Sent#"],
+  $("recent").innerHTML = table(["Time", "Model", "Path", "Client", "Status#", "Waited#", "Duration#", "In#", "Out#", "Tok/s#", "Sent#"],
     act.recent.slice(0, 100).map(r => {
       const cls = r.status >= 500 ? "bad" : r.status >= 400 ? "warn" : "ok";
+      const tps = r.gen_tokens && r.gen_duration ? (r.gen_tokens / (r.gen_duration / 1e9)) : 0;
       return `<tr><td class="mono">${time(r.start)}</td><td class="wrap">${esc(r.model || "-")}</td><td class="mono">${esc(r.method)} ${esc(r.path)}</td>
-        <td class="mono">${esc(r.client)}</td><td class="num ${cls}">${r.status}</td><td class="num">${dur(r.duration)}</td><td class="num">${bytes(r.bytes)}</td></tr>`;
+        <td class="mono">${esc(r.client)}</td><td class="num ${cls}">${r.status}</td><td class="num">${r.queued >= 1e8 ? dur(r.queued) : "-"}</td><td class="num">${dur(r.duration)}</td>
+        <td class="num">${tokens(r.prompt_tokens)}</td><td class="num">${tokens(r.gen_tokens)}</td><td class="num">${tps && tps <= 2000 ? tps.toFixed(1) : "-"}</td><td class="num">${bytes(r.bytes)}</td></tr>`;
     }), "No requests since the server started.");
 
   $("log").innerHTML = table(["Time", "Level", "Message"],
@@ -332,19 +423,24 @@ function attachHover(el, ch) {
   svg.addEventListener("mouseleave", () => { tip.style.display = "none"; guide.style.display = "none"; });
 }
 
-// the machines of the newest history sample: memory and GPU load
-let lastMachines = [];
+// the machines and link traffic of the newest history sample, and the longest
+// request of each model in the chart range
+let lastMachines = [], lastLink = null, maxTokens = {};
 
 // renderSummary fills the one-line header: memory and GPU load of each
 // machine, requests running and models loaded.
 function renderSummary(st, act) {
   const parts = lastMachines.map(m => {
     const name = m.name === "this machine" ? "here" : m.name;
-    const gpu = m.util >= 0 ? `, GPU ${Math.round(m.util)}%` : "";
-    return `<span><b>${esc(name)}</b> ${Math.round(m.used / 1e9)}/${Math.round(m.total / 1e9)} GB${gpu}</span>`;
+    const gpu = m.util >= 0 ? `, GPU ${Math.round(m.util)}%` + (m.temp ? ` ${Math.round(m.temp)}°C` : "") : "";
+    const cpu = m.cpu >= 0 ? `, CPU ${Math.round(m.cpu)}%` : "";
+    return `<span><b>${esc(name)}</b> ${Math.round(m.used / 1e9)}/${Math.round(m.total / 1e9)} GB${gpu}${cpu}</span>`;
   });
+  if (lastLink && lastLink.rx + lastLink.tx >= 1e5) parts.push(`<span>link ↓${rate(lastLink.rx)} ↑${rate(lastLink.tx)}</span>`);
   const running = act.in_flight.length;
+  const waiting = act.in_flight.filter(r => r.waiting).length;
   parts.push(`<span class="${running ? "ok" : "muted"}">${running} running</span>`);
+  if (waiting) parts.push(`<span class="warn">${waiting} waiting</span>`);
   parts.push(`<span>${(st.loaded || []).length} loaded</span>`);
   $("summary").innerHTML = parts.join(` <span class="muted">·</span> `);
 }
@@ -352,6 +448,9 @@ function renderSummary(st, act) {
 function renderCharts(hs) {
   const newest = hs.samples[hs.samples.length - 1];
   lastMachines = (newest && newest.machines) || [];
+  lastLink = (newest && newest.link) || null;
+  maxTokens = {};
+  for (const b of hs.buckets) for (const [m, st] of Object.entries(b.models)) maxTokens[m] = Math.max(maxTokens[m] || 0, st.max_tokens || 0);
   const from = Date.parse(hs.from), to = Date.parse(hs.to);
   const models = hs.models || [];
   const color = m => modelColors[m] || (modelColors[m] = PALETTE[Object.keys(modelColors).length % PALETTE.length]);
@@ -370,12 +469,31 @@ function renderCharts(hs) {
       series: machines.map((n, i) => ({name: n, color: machineColor(i), values: mval(n, m => m.util >= 0 ? m.util : null)}))}),
     chart({title: "Memory used", kind: "line", xs, from, to, yMax: totalMem || undefined, fmt: v => bytes(v),
       series: machines.map((n, i) => ({name: n, color: machineColor(i), values: mval(n, m => m.used)}))}),
+    chart({title: "GPU temperature", kind: "line", xs, from, to, fmt: v => v.toFixed(0) + " °C",
+      series: machines.map((n, i) => ({name: n, color: machineColor(i), values: mval(n, m => m.util >= 0 && m.temp ? m.temp : null)})).filter(s => s.values.some(v => v != null))}),
+    chart({title: "GPU power", kind: "line", xs, from, to, fmt: v => v.toFixed(0) + " W",
+      series: machines.map((n, i) => ({name: n, color: machineColor(i), values: mval(n, m => m.util >= 0 && m.power ? m.power : null)})).filter(s => s.values.some(v => v != null))}),
+    chart({title: "CPU load", kind: "line", xs, from, to, yMax: 100, fmt: v => v.toFixed(0) + "%",
+      series: machines.map((n, i) => ({name: n, color: machineColor(i), values: mval(n, m => m.cpu >= 0 ? m.cpu : null)})).filter(s => s.values.some(v => v != null))}),
+    chart({title: "Link to the worker", kind: "line", xs, from, to, fmt: v => rate(v),
+      series: [{name: "from the worker", color: cssVar("--remote"), values: hs.samples.map(s => s.link ? s.link.rx : null)},
+        {name: "to the worker", color: cssVar("--accent"), values: hs.samples.map(s => s.link ? s.link.tx : null)}].filter(s => s.values.some(v => v != null))}),
+    chart({title: "Requests waiting for their model", kind: "area", xs, from, to, fmt: v => String(Math.round(v)),
+      series: [{name: "waiting (queue or load)", color: cssVar("--warn"), values: hs.samples.map(s => s.waiting || 0)}].filter(s => s.values.some(v => v > 0))}),
+    chart({title: "Average wait for the model, by model", kind: "line", xs: bx, from, to, fmt: v => dur(v * 1e9),
+      series: per(m => m && m.avg_queued >= 0.1 ? m.avg_queued : null, v => v != null)}),
     chart({title: "Requests running, by model", kind: "area", stacked: true, xs, from, to, fmt: v => String(Math.round(v * 10) / 10),
       series: [...models.map(m => ({name: m, color: color(m), values: hs.samples.map(s => (s.active || {})[m] || 0)})),
         {name: "without a model", color: "#999999", values: hs.samples.map(s => Math.max(0, s.in_flight - sum(s.active)))}]
         .filter(s => s.values.some(v => v > 0))}),
     chart({title: `Requests finished per ${bstep}, by model`, kind: "bar", stacked: true, xs: bx, from, to, barWidth: hs.bucket_step * 1000, fmt: v => String(Math.round(v)),
       series: models.map(m => ({name: m, color: color(m), values: hs.buckets.map(b => (b.models[m] || {}).requests || 0)})).filter(s => s.values.some(v => v > 0))}),
+    chart({title: `Server errors per ${bstep}, by model`, kind: "bar", stacked: true, xs: bx, from, to, barWidth: hs.bucket_step * 1000, fmt: v => String(Math.round(v)),
+      series: models.map(m => ({name: m, color: color(m), values: hs.buckets.map(b => (b.models[m] || {}).errors || 0)})).filter(s => s.values.some(v => v > 0))}),
+    chart({title: `Tokens generated per ${bstep}, by model`, kind: "bar", stacked: true, xs: bx, from, to, barWidth: hs.bucket_step * 1000, fmt: v => tokens(v),
+      series: models.map(m => ({name: m, color: color(m), values: hs.buckets.map(b => (b.models[m] || {}).gen_tokens || 0)})).filter(s => s.values.some(v => v > 0))}),
+    chart({title: `Prompt tokens per ${bstep}, by model`, kind: "bar", stacked: true, xs: bx, from, to, barWidth: hs.bucket_step * 1000, fmt: v => tokens(v),
+      series: models.map(m => ({name: m, color: color(m), values: hs.buckets.map(b => (b.models[m] || {}).prompt_tokens || 0)})).filter(s => s.values.some(v => v > 0))}),
     chart({title: "Generation speed (tokens/s), by model", kind: "line", xs: bx, from, to, fmt: v => v.toFixed(1),
       series: per(m => m && m.tok_per_sec ? m.tok_per_sec : null, v => v != null)}),
     chart({title: "Average request time, by model", kind: "line", xs: bx, from, to, fmt: v => dur(v * 1e9),
@@ -416,10 +534,13 @@ async function refresh() {
     ]);
     $("version").textContent = `Ollama ${st.version}, llama.cpp ${st.llama_cpp}, policy ${policyText(st.config)}`;
     $("uptime").textContent = "running for " + dur((Date.parse(act.now) - Date.parse(act.started_at)) * 1e6);
+    await refreshHistory(false).catch(() => {});
+    renderWarnings(st);
     renderMachines(st);
     renderLoaded(st, act);
+    renderLoads(act);
     renderActivity(act);
-    await refreshHistory(false);
+    renderRules(st.config);
     renderSummary(st, act);
     $("updated").textContent = "updated " + new Date().toLocaleTimeString();
     $("updated").className = "meta";
