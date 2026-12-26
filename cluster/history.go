@@ -101,6 +101,9 @@ type ModelStats struct {
 	PromptTokens int     `json:"prompt_tokens,omitempty"`
 	GenTokens    int     `json:"gen_tokens,omitempty"`
 	TokPerSec    float64 `json:"tok_per_sec,omitempty"`
+	// PrefillPerSec is the speed prompts are read at, without the tokens
+	// that came from the cache.
+	PrefillPerSec float64 `json:"prefill_per_sec,omitempty"`
 	// MaxTokens is the longest request (prompt and generated tokens), how
 	// much of the context it used; AvgQueued the average time requests
 	// waited for the model.
@@ -111,11 +114,19 @@ type ModelStats struct {
 	queued    float64
 	genTokens int
 	genSec    float64
+
+	prefillTokens int
+	prefillSec    float64
 }
 
 // maxTokPerSec is more than any model generates for one request; a request
 // that reports more measured its time wrong and is left out of the speed.
 const maxTokPerSec = 2000
+
+// minPrefillTokens is the shortest prefill that tells the speed. A prompt that
+// is nearly all in the cache computes a token or two, and the fixed cost of a
+// batch would show as a drop of the speed.
+const minPrefillTokens = 32
 
 const (
 	maxPoints  = 360
@@ -186,6 +197,10 @@ func (a *Activity) History(span time.Duration) HistoryResponse {
 			m.genTokens += r.GenTokens
 			m.genSec += r.GenDuration.Seconds()
 		}
+		if r.PrefillTokens >= minPrefillTokens && r.PromptDuration > 0 {
+			m.prefillTokens += r.PrefillTokens
+			m.prefillSec += r.PromptDuration.Seconds()
+		}
 		count[r.Model]++
 	}
 	for _, b := range resp.Buckets {
@@ -194,6 +209,9 @@ func (a *Activity) History(span time.Duration) HistoryResponse {
 			m.AvgQueued = m.queued / float64(m.Requests)
 			if m.genSec > 0 {
 				m.TokPerSec = float64(m.genTokens) / m.genSec
+			}
+			if m.prefillSec > 0 {
+				m.PrefillPerSec = float64(m.prefillTokens) / m.prefillSec
 			}
 		}
 	}

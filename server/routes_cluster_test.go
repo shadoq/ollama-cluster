@@ -73,6 +73,10 @@ func TestTokensFrom(t *testing.T) {
 	if got := tokensFrom(stream); got.GenTokens != 3 || got.PromptTokens != 7 || got.GenDuration != 1500 {
 		t.Fatalf("ollama: %+v", got)
 	}
+	cached := []byte(`{"done":true,"prompt_eval_count":100,"prompt_eval_cached_count":60,"prompt_eval_duration":2000,"eval_count":3,"eval_duration":1500}`)
+	if got := tokensFrom(cached); got.PromptTokens != 100 || got.CachedTokens != 60 || got.PrefillTokens != 40 || got.PromptDuration != 2000 {
+		t.Fatalf("cached: %+v", got)
+	}
 	openai := []byte(`data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":21,"total_tokens":30}}` + "\n\ndata: [DONE]\n")
 	if got := tokensFrom(openai); got.GenTokens != 21 || got.PromptTokens != 9 || got.GenDuration != 0 {
 		t.Fatalf("openai: %+v", got)

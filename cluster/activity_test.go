@@ -119,6 +119,88 @@ func TestHistory(t *testing.T) {
 	}
 }
 
+func TestPrefillSpeed(t *testing.T) {
+	a := NewActivity()
+	end := func(runs ...Run) {
+		id := a.Begin(Request{Method: "POST", Path: "/v1/chat/completions", Model: "m"})
+		for _, r := range runs {
+			a.AddRun(id, r)
+		}
+		a.End(id, 200, 1, Tokens{PromptTokens: 7, GenTokens: 7})
+	}
+	// two runs of the model for one request: the work adds up, the prompt is the longer one
+	end(Run{Reason: "stop", Place: "split", Context: 4096, Tokens: Tokens{PromptTokens: 1000, PrefillTokens: 1000, PromptDuration: time.Second, GenTokens: 10, GenDuration: time.Second, DraftTokens: 8, DraftAccepted: 2}},
+		Run{Reason: "length", Place: "here", Context: 8192, Tokens: Tokens{PromptTokens: 1500, CachedTokens: 1000, PrefillTokens: 500, PromptDuration: 500 * time.Millisecond, GenTokens: 20, GenDuration: time.Second, DraftTokens: 2, DraftAccepted: 2}})
+	// a prompt from the cache: 1 token in 20 ms is no speed
+	end(Run{Tokens: Tokens{PromptTokens: 1500, CachedTokens: 1499, PrefillTokens: 1, PromptDuration: 20 * time.Millisecond, GenTokens: 5, GenDuration: time.Second}})
+	// nothing measured: the counts of the response stay
+	end()
+	a.AddRun(0, Run{Tokens: Tokens{GenTokens: 1}})
+
+	r := a.Snapshot().Recent
+	if r[0].PromptTokens != 7 || r[0].GenTokens != 7 || r[0].PrefillTokens != 0 {
+		t.Fatalf("not measured: %+v", r[0].Tokens)
+	}
+	want := Tokens{PromptTokens: 1500, CachedTokens: 1000, PrefillTokens: 1500, PromptDuration: 1500 * time.Millisecond, GenTokens: 30, GenDuration: 2 * time.Second, DraftTokens: 10, DraftAccepted: 4}
+	if r[2].Tokens != want {
+		t.Fatalf("measured: %+v, want %+v", r[2].Tokens, want)
+	}
+	if r[2].Reason != "length" || r[2].Place != "here" || r[2].Context != 8192 {
+		t.Fatalf("the last run: %+v", r[2])
+	}
+	for _, b := range a.History(time.Minute).Buckets {
+		if m := b.Models["m"]; m != nil && m.PrefillPerSec != 1000 {
+			t.Fatalf("prefill speed %v, want 1000", m.PrefillPerSec)
+		}
+	}
+}
+
+func TestRequestInsight(t *testing.T) {
+	a := NewActivity()
+
+	// waited 10 s, the last 4 of them for the load of the model
+	id := a.Begin(Request{Model: "m", Start: time.Now().Add(-20 * time.Second), Details: &RequestDetails{UserAgent: strings.Repeat("x", 2*maxField), BodyBytes: 9}})
+	a.Describe(id, RequestDetails{Messages: 3})
+	a.Wait(id, true)
+	a.inFlight[id].waitAt = time.Now().Add(-10 * time.Second)
+	a.loads = append(a.loads,
+		LoadEvent{Model: "m:latest", Start: time.Now().Add(-time.Hour), Duration: time.Second},
+		LoadEvent{Model: "m:latest", Start: time.Now().Add(-4 * time.Second), Duration: 4 * time.Second},
+		LoadEvent{Model: "other", Start: time.Now().Add(-9 * time.Second), Duration: time.Second})
+	a.Wait(id, false)
+	a.AddRun(id, Run{Reason: "stop", Tokens: Tokens{GenTokens: 5, GenDuration: 6 * time.Second}})
+	a.SetResult(id, ReasonToolCalls, time.Hour)
+	a.End(id, 200, 1, Tokens{})
+
+	near := func(got, want time.Duration) bool { return (got - want).Abs() < 500*time.Millisecond }
+	r := a.Snapshot().Recent[0]
+	if !near(r.Queued, 10*time.Second) || !near(r.Loading, 4*time.Second) || !near(r.FirstToken, 14*time.Second) {
+		t.Fatalf("queued %s, loading %s, first token %s", r.Queued, r.Loading, r.FirstToken)
+	}
+	if r.Reason != ReasonToolCalls {
+		t.Fatalf("reason %q, the runner's must not hide the tool call", r.Reason)
+	}
+	if d := r.Details; d == nil || !d.Known || d.Messages != 3 || d.BodyBytes != 9 || len(d.UserAgent) > maxField+3 {
+		t.Fatalf("details: %+v", r.Details)
+	}
+
+	// not measured by a runner: the response tells
+	id = a.Begin(Request{Model: "mlx"})
+	a.SetResult(id, "stop", time.Second)
+	a.End(id, 200, 1, Tokens{})
+	if r := a.Snapshot().Recent[0]; r.Reason != "stop" || r.FirstToken != time.Second {
+		t.Fatalf("from the response: %+v", r)
+	}
+
+	// details are kept for the listed requests only
+	for range keepRequests {
+		a.End(a.Begin(Request{Details: &RequestDetails{}}), 200, 0, Tokens{})
+	}
+	if a.done[0].Details != nil || a.done[len(a.done)-keepRequests].Details == nil {
+		t.Fatal("details of old requests not dropped, or of a listed one missing")
+	}
+}
+
 func TestParseGPU(t *testing.T) {
 	g := parseGPU("10, 50, 20.5\n30, 60, [N/A]\n")
 	if g == nil || g.Util != 20 || g.Temperature != 60 || g.Power != 20.5 {

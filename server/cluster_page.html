@@ -59,6 +59,12 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .slots { margin-top: 6px; font-size: 12.5px; }
 .slots div { display: flex; gap: 8px; }
 .pill.here { border-color: var(--accent); } .pill.worker { border-color: var(--remote); } .pill.tensor, .pill.split { border-color: var(--warn); }
+.req { cursor: pointer; } .req:hover td { background: var(--bar); }
+.req button { border: 0; background: none; padding: 0; font: inherit; color: inherit; white-space: nowrap; }
+.req.open td { border-bottom-color: transparent; }
+.details { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 2px 24px; padding: 2px 0 8px 14px; font-size: 13px; }
+.details > div { display: grid; grid-template-columns: 90px 1fr; gap: 10px; }
+.details > div > span:first-child { color: var(--muted); }
 .log td { padding: 3px 8px 3px 0; }
 .wrap { word-break: break-word; }
 .ranges { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
@@ -131,6 +137,7 @@ function ctx(n) {
 }
 function time(t) { return new Date(t).toLocaleTimeString(); }
 function tokens(n) { return !n ? "-" : n >= 10000 ? Math.round(n / 1000) + "k" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); }
+function speed(v) { return v >= 100 ? v.toFixed(0) : v.toFixed(1); }
 function rate(bps) { return bps >= 1e9 ? (bps / 1e9).toFixed(2) + " GB/s" : bps >= 1e6 ? (bps / 1e6).toFixed(1) + " MB/s" : bps >= 1e3 ? (bps / 1e3).toFixed(0) + " kB/s" : Math.round(bps) + " B/s"; }
 function ago(t, now) { return dur((now - Date.parse(t)) * 1e6); }
 function placePill(p) { return `<span class="pill ${esc(p)}">${esc(p)}</span>`; }
@@ -283,20 +290,84 @@ function renderLoaded(st, act) {
       until = left > 0 ? "in " + dur(left * 1e6) : "now";
     }
     const c = l.train_context && l.train_context !== l.context ? `${ctx(l.context)} <span class="muted">of ${ctx(l.train_context)}</span>` : ctx(l.context);
-    // the longest request in the chart range, against the context of one slot
+    // the longest request in the chart range, against the context; every slot has all of it
     const base = l.model.replace(/:latest$/, "");
     const longest = Math.max(maxTokens[l.model] || 0, maxTokens[base] || 0, maxTokens[base + ":latest"] || 0);
-    const slotCtx = l.context / Math.max(l.parallel || 1, 1);
-    const used = longest ? `${tokens(longest)} <span class="muted">${slotCtx ? Math.round(100 * longest / slotCtx) + "%" : ""}</span>` : "-";
+    const used = longest ? `${tokens(longest)} <span class="muted">${l.context ? Math.round(100 * longest / l.context) + "%" : ""}</span>` : "-";
     const loads = (act.loads || []).filter(e => e.model === l.model && !e.error).length;
     return `<tr><td class="wrap">${esc(l.model)}</td><td class="num">${bytes(l.size || (l.devices || []).reduce((a, d) => a + d.size, 0))}</td>
       <td>${where}</td><td class="num">${c}</td><td class="num">${used}</td><td class="num">${l.parallel || "-"}</td><td class="num">${l.active}</td><td class="num">${loads || "-"}</td><td>${until}</td></tr>`;
   });
   $("loaded").innerHTML = table(["Model", "Memory#", "Where", "Context#", "Longest request#", "Slots#", "Active#", "Loads#", "Unloads"], rows, "No model is loaded.") +
-    (rows.length ? `<div class="muted" style="font-size:12px;margin-top:4px">Longest request: prompt and answer tokens of the longest request in the chart range, against the context of one slot. Loads: loads in the last ${(act.loads || []).length} recorded.</div>` : "");
+    (rows.length ? `<div class="muted" style="font-size:12px;margin-top:4px">Longest request: prompt and answer tokens of the longest request in the chart range, against the context, which every slot has in full. Loads: loads in the last ${(act.loads || []).length} recorded.</div>` : "");
+}
+
+// requests whose details are open, by id
+const openReq = new Set();
+let lastAct = null;
+$("recent").addEventListener("click", ev => {
+  const tr = ev.target.closest("tr[data-id]");
+  if (!tr || String(getSelection())) return;
+  const id = Number(tr.dataset.id);
+  if (!openReq.delete(id)) openReq.add(id);
+  if (lastAct) renderRecent(lastAct);
+  const b = $("recent").querySelector(`tr[data-id="${id}"] button`);
+  if (b) b.focus({preventScroll: true});
+});
+
+// requestDetails is the row under a request: what the client asked for and
+// where the time went.
+function requestDetails(r) {
+  const d = r.details || {};
+  const items = [];
+  const add = (k, v) => { if (v) items.push(`<div><span>${k}</span><span class="wrap">${v}</span></div>`); };
+  const queued = r.queued || 0, loading = Math.min(r.loading || 0, queued), prefill = r.prompt_duration || 0, gen = r.gen_duration || 0;
+  const other = r.duration - queued - prefill - gen;
+  add("Time", [queued - loading >= 1e6 ? `queue ${dur(queued - loading)}` : "", loading ? `load ${dur(loading)}` : "", prefill ? `prefill ${dur(prefill)}` : "",
+    gen ? `generation ${dur(gen)}` : "", (prefill || gen) && other >= 1e6 ? `other ${dur(other)}` : ""].filter(Boolean).join(", "));
+  add("Prompt", r.prompt_tokens ? `${r.prompt_tokens} tokens` + (prefill ? `: ${r.cached_tokens || 0} from the cache, ${r.prefill_tokens || 0} read` : "") : "");
+  add("Context", r.context ? `${r.prompt_tokens + r.gen_tokens} of ${r.context} tokens` : "");
+  add("Draft", r.draft_tokens ? `${r.draft_accepted || 0} of ${r.draft_tokens} tokens accepted` : "");
+  if (d.known) {
+    add("Stream", d.stream ? "yes" : "no");
+    add("Think", d.think ? esc(d.think) : `<span class="muted">not set</span>`);
+    add("Content", [d.messages ? `${d.messages} message${d.messages === 1 ? "" : "s"}` : "", d.tools ? `${d.tools} tool${d.tools === 1 ? "" : "s"}` : "", d.images ? `${d.images} image${d.images === 1 ? "" : "s"}` : ""].filter(Boolean).join(", "));
+    add("Format", d.format === "schema" ? "JSON schema" : d.format ? "JSON" : "");
+    add("Options", d.options ? esc(d.options) : `<span class="muted">none set by the request</span>`);
+  }
+  add("App", esc(d.user_agent));
+  add("Size", d.body_bytes ? `request ${bytes(d.body_bytes)}, response ${bytes(r.bytes)}` : "");
+  return `<div class="details">${items.join("")}</div>`;
+}
+
+function reasonText(r) {
+  if (!r.reason) return "-";
+  return `<span class="${r.reason === "length" || r.reason === "canceled" ? "warn" : ""}">${esc(r.reason.replace("tool_calls", "tool call"))}</span>`;
+}
+
+function renderRecent(act) {
+  const head = ["Time", "Model", "Where", "Path", "Client", "Status#", "End", "Waited#", "TTFT#", "Duration#", "In (cached)#", "Context#", "Out#", "Prefill tok/s#", "Gen tok/s#", "Draft#", "Sent#"];
+  $("recent").innerHTML = table(head,
+    act.recent.slice(0, 100).map(r => {
+      const cls = r.status >= 500 ? "bad" : r.status >= 400 ? "warn" : "ok";
+      const open = openReq.has(r.id);
+      const tps = r.gen_tokens && r.gen_duration ? (r.gen_tokens / (r.gen_duration / 1e9)) : 0;
+      const pps = r.prefill_tokens && r.prompt_duration ? r.prefill_tokens / (r.prompt_duration / 1e9) : 0;
+      // a prompt nearly all in the cache says little about the speed
+      const prefill = pps ? `<span class="${r.prefill_tokens < 32 ? "muted" : ""}" title="${r.prefill_tokens} tokens read in ${dur(r.prompt_duration)}, ${r.cached_tokens || 0} more from the cache">${speed(pps)}</span>` : "-";
+      const cached = r.prompt_tokens && r.prompt_duration ? ` <span class="muted">(${Math.floor(100 * (r.cached_tokens || 0) / r.prompt_tokens)}%)</span>` : "";
+      const pct = r.context ? 100 * (r.prompt_tokens + r.gen_tokens) / r.context : 0;
+      const used = pct ? `<span class="${pct >= 90 ? "warn" : ""}">${pct < 1 ? "<1" : Math.round(pct)}%</span>` : "-";
+      return `<tr class="req${open ? " open" : ""}" data-id="${r.id}"><td class="mono"><button aria-expanded="${open}">${open ? "▾" : "▸"} ${time(r.start)}</button></td><td class="wrap">${esc(r.model || "-")}</td><td>${r.place ? placePill(r.place) : "-"}</td><td class="mono">${esc(r.method)} ${esc(r.path)}</td>
+        <td class="mono">${esc(r.client)}</td><td class="num ${cls}">${r.status}</td><td>${reasonText(r)}</td><td class="num">${r.queued >= 1e8 ? dur(r.queued) : "-"}</td><td class="num">${r.first_token ? dur(r.first_token) : "-"}</td><td class="num">${dur(r.duration)}</td>
+        <td class="num">${tokens(r.prompt_tokens)}${cached}</td><td class="num">${used}</td><td class="num">${tokens(r.gen_tokens)}</td><td class="num">${prefill}</td><td class="num">${tps && tps <= 2000 ? tps.toFixed(1) : "-"}</td>
+        <td class="num">${r.draft_tokens ? Math.round(100 * (r.draft_accepted || 0) / r.draft_tokens) + "%" : "-"}</td><td class="num">${bytes(r.bytes)}</td></tr>` +
+        (open ? `<tr><td colspan="${head.length}">${requestDetails(r)}</td></tr>` : "");
+    }), "No requests since the server started.");
 }
 
 function renderActivity(act) {
+  lastAct = act;
   $("inflight").innerHTML = table(["Model", "Path", "Client", "State", "Running#"],
     act.in_flight.map(r => {
       const state = r.waiting ? `<span class="warn">waiting for the model ${dur(r.queued)}</span>` : r.queued > 1e9 ? `running <span class="muted">(waited ${dur(r.queued)})</span>` : "running";
@@ -308,14 +379,7 @@ function renderActivity(act) {
   $("totals").innerHTML = `<div>${act.total} finished, <span class="${act.errors ? "bad" : "muted"}">${act.errors} with a server error</span></div>` +
     table(["Model", "Requests#"], models.map(([m, n]) => `<tr><td class="wrap">${esc(m)}</td><td class="num">${n}</td></tr>`), "No requests with a model yet.");
 
-  $("recent").innerHTML = table(["Time", "Model", "Path", "Client", "Status#", "Waited#", "Duration#", "In#", "Out#", "Tok/s#", "Sent#"],
-    act.recent.slice(0, 100).map(r => {
-      const cls = r.status >= 500 ? "bad" : r.status >= 400 ? "warn" : "ok";
-      const tps = r.gen_tokens && r.gen_duration ? (r.gen_tokens / (r.gen_duration / 1e9)) : 0;
-      return `<tr><td class="mono">${time(r.start)}</td><td class="wrap">${esc(r.model || "-")}</td><td class="mono">${esc(r.method)} ${esc(r.path)}</td>
-        <td class="mono">${esc(r.client)}</td><td class="num ${cls}">${r.status}</td><td class="num">${r.queued >= 1e8 ? dur(r.queued) : "-"}</td><td class="num">${dur(r.duration)}</td>
-        <td class="num">${tokens(r.prompt_tokens)}</td><td class="num">${tokens(r.gen_tokens)}</td><td class="num">${tps && tps <= 2000 ? tps.toFixed(1) : "-"}</td><td class="num">${bytes(r.bytes)}</td></tr>`;
-    }), "No requests since the server started.");
+  renderRecent(act);
 
   $("log").innerHTML = table(["Time", "Level", "Message"],
     act.log.slice(0, 200).map(e => {
@@ -326,7 +390,7 @@ function renderActivity(act) {
 
 // --- charts -------------------------------------------------------------------
 
-const RANGES = [["1 min", 1], ["1 h", 60], ["2 h", 120], ["4 h", 240], ["6 h", 360], ["12 h", 720], ["24 h", 1440], ["48 h", 2880]];
+const RANGES = [["1 min", 1], ["5 min", 5], ["15 min", 15], ["30 min", 30], ["1 h", 60], ["2 h", 120], ["4 h", 240], ["6 h", 360], ["12 h", 720], ["24 h", 1440], ["48 h", 2880]];
 const PALETTE = ["#2f6fed", "#e8762d", "#1f9d55", "#c2417e", "#8a4fe0", "#0f9fb5", "#b58b00", "#d64545", "#5a6b8c", "#7fb800"];
 let range = 60, historyAt = 0;
 // a model keeps its color while the page is open
@@ -496,6 +560,8 @@ function renderCharts(hs) {
       series: models.map(m => ({name: m, color: color(m), values: hs.buckets.map(b => (b.models[m] || {}).prompt_tokens || 0)})).filter(s => s.values.some(v => v > 0))}),
     chart({title: "Generation speed (tokens/s), by model", kind: "line", xs: bx, from, to, fmt: v => v.toFixed(1),
       series: per(m => m && m.tok_per_sec ? m.tok_per_sec : null, v => v != null)}),
+    chart({title: "Prefill speed (prompt tokens/s without cached), by model", kind: "line", xs: bx, from, to, fmt: v => speed(v),
+      series: per(m => m && m.prefill_per_sec ? m.prefill_per_sec : null, v => v != null)}),
     chart({title: "Average request time, by model", kind: "line", xs: bx, from, to, fmt: v => dur(v * 1e9),
       series: per(m => m ? m.avg_seconds : null, v => v != null)}),
     chart({title: "Memory of loaded models", kind: "area", stacked: true, xs, from, to, fmt: v => bytes(v),

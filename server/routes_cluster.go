@@ -525,6 +525,10 @@ func clusterActivityMiddleware() gin.HandlerFunc {
 			Method: c.Request.Method,
 			Path:   path,
 			Client: clientAddr(c.Request),
+			Details: &cluster.RequestDetails{
+				UserAgent: c.Request.UserAgent(),
+				BodyBytes: max(c.Request.ContentLength, 0),
+			},
 		})
 		// clients often send JSON without a content type, so any POST body
 		// except uploads is checked
@@ -550,6 +554,7 @@ func clusterActivityMiddleware() gin.HandlerFunc {
 		}
 		// the scheduler marks the time the request waits for its model
 		c.Request = c.Request.WithContext(cluster.WithRequestID(c.Request.Context(), id))
+		started, clientCtx := time.Now(), c.Request.Context()
 		tw := &tailWriter{ResponseWriter: c.Writer}
 		c.Writer = tw
 		// recorded also when the handler panics (e.g. an aborted proxy copy)
@@ -561,6 +566,7 @@ func clusterActivityMiddleware() gin.HandlerFunc {
 		}()
 		c.Next()
 		done = true
+		cluster.Recorder.SetResult(id, tw.reason(clientCtx.Err() != nil), tw.firstToken(started))
 		cluster.Recorder.End(id, tw.Status(), tw.Size(), tw.tokens())
 	}
 }

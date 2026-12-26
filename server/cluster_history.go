@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"regexp"
@@ -144,6 +145,47 @@ type tailWriter struct {
 	// between the first and the last chunk is the generation time
 	writes      int
 	first, last time.Time
+
+	// toolCalls is set once a chunk carries a tool call
+	toolCalls bool
+}
+
+// toolCallMarks start a tool call in the Ollama and OpenAI, the Anthropic and
+// the Responses API. Quotes in generated text are escaped, so text cannot
+// contain them.
+var toolCallMarks = [][]byte{[]byte(`"tool_calls":[{`), []byte(`"type":"tool_use"`), []byte(`"type":"function_call"`)}
+
+var endReason = regexp.MustCompile(`"(?:done_reason|finish_reason|stop_reason)":\s*"([a-z_]+)"`)
+
+// reason is why the generation ended, in the words of the Ollama API; empty
+// for responses that generate nothing.
+func (w *tailWriter) reason(canceled bool) string {
+	all := endReason.FindAllSubmatch(w.tail, -1)
+	switch {
+	case w.toolCalls:
+		return cluster.ReasonToolCalls
+	case len(all) == 0 && canceled:
+		return "canceled"
+	case len(all) == 0:
+		return ""
+	}
+	switch r := string(all[len(all)-1][1]); r {
+	case "end_turn", "stop_sequence":
+		return "stop"
+	case "max_tokens":
+		return "length"
+	default:
+		return r
+	}
+}
+
+// firstToken is the time to the first chunk of a stream, 0 for a response
+// sent at once.
+func (w *tailWriter) firstToken(start time.Time) time.Duration {
+	if w.writes <= 2 {
+		return 0
+	}
+	return w.first.Sub(start)
 }
 
 // tokens returns the token counts of the response. When the response does
@@ -183,6 +225,9 @@ func (w *tailWriter) keep(b []byte) {
 	}
 	w.writes++
 	w.last = now
+	for i := 0; i < len(toolCallMarks) && !w.toolCalls; i++ {
+		w.toolCalls = bytes.Contains(b, toolCallMarks[i])
+	}
 	if len(b) >= tailSize {
 		w.tail = append(w.tail[:0], b[len(b)-tailSize:]...)
 		return
@@ -198,12 +243,16 @@ var (
 	evalCount       = regexp.MustCompile(`"eval_count":\s*(\d+)`)
 	evalDuration    = regexp.MustCompile(`"eval_duration":\s*(\d+)`)
 	promptEvalCount = regexp.MustCompile(`"prompt_eval_count":\s*(\d+)`)
+	promptCached    = regexp.MustCompile(`"prompt_eval_cached_count":\s*(\d+)`)
+	promptDuration  = regexp.MustCompile(`"prompt_eval_duration":\s*(\d+)`)
 	// OpenAI-compatible API: /v1/chat/completions, /v1/completions, /v1/responses
 	completionTokens = regexp.MustCompile(`"(?:completion_tokens|output_tokens)":\s*(\d+)`)
 	promptTokens     = regexp.MustCompile(`"(?:prompt_tokens|input_tokens)":\s*(\d+)`)
 )
 
-// tokensFrom reads the token counts from the end of a response.
+// tokensFrom reads the token counts from the end of a response. The runner
+// reports them for models on llama-server (cluster.Activity.AddRun); this is
+// for the rest, e.g. MLX and cloud models.
 func tokensFrom(tail []byte) cluster.Tokens {
 	last := func(re *regexp.Regexp) int {
 		all := re.FindAllSubmatch(tail, -1)
@@ -218,6 +267,11 @@ func tokensFrom(tail []byte) cluster.Tokens {
 		t.GenTokens = n
 		t.GenDuration = time.Duration(last(evalDuration))
 		t.PromptTokens = last(promptEvalCount)
+		t.CachedTokens = min(last(promptCached), t.PromptTokens)
+		if d := last(promptDuration); d > 0 {
+			t.PromptDuration = time.Duration(d)
+			t.PrefillTokens = t.PromptTokens - t.CachedTokens
+		}
 		return t
 	}
 	t.GenTokens = last(completionTokens)

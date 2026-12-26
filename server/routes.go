@@ -338,6 +338,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
+	describeGenerate(c, &req)
+
 	if req.TopLogprobs < 0 || req.TopLogprobs > 20 {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "top_logprobs must be between 0 and 20"})
 		return
@@ -3146,6 +3148,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			return
 		}
 	}
+
+	describeChat(c, &req)
 
 	if req.TopLogprobs < 0 || req.TopLogprobs > 20 {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "top_logprobs must be between 0 and 20"})

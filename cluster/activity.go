@@ -46,6 +46,41 @@ type Request struct {
 	Waiting bool          `json:"waiting,omitempty"`
 	Queued  time.Duration `json:"queued,omitempty"`
 	waitAt  time.Time
+	// Loading is the part of Queued in which the model was loading.
+	Loading time.Duration `json:"loading,omitempty"`
+
+	// FirstToken is the time from the start of the request to its first
+	// token, Reason why the generation ended (stop, length, tool_calls,
+	// canceled), Place where the model ran (here, worker, split, tensor,
+	// cpu) and Context the context one request may use there.
+	FirstToken time.Duration `json:"first_token,omitempty"`
+	Reason     string        `json:"reason,omitempty"`
+	Place      string        `json:"place,omitempty"`
+	Context    int           `json:"context,omitempty"`
+
+	// Details is kept for the requests the page lists only.
+	Details *RequestDetails `json:"details,omitempty"`
+
+	// measured sums up what the runner reported for the request, see AddRun
+	measured Run
+	runs     int
+}
+
+// RequestDetails is what a client asked for, without any content: the page
+// has no authentication.
+type RequestDetails struct {
+	UserAgent string `json:"user_agent,omitempty"`
+	BodyBytes int64  `json:"body_bytes,omitempty"`
+
+	// The rest is known for chat and generate requests of all APIs.
+	Known    bool   `json:"known,omitempty"`
+	Stream   bool   `json:"stream,omitempty"`
+	Think    string `json:"think,omitempty"` // on, off or a level; empty when not set
+	Messages int    `json:"messages,omitempty"`
+	Tools    int    `json:"tools,omitempty"`
+	Images   int    `json:"images,omitempty"`
+	Format   string `json:"format,omitempty"`  // json or schema
+	Options  string `json:"options,omitempty"` // the numeric options the request sets
 }
 
 // Tokens are the token counts a generation response reports. GenDuration is
@@ -55,6 +90,18 @@ type Tokens struct {
 	PromptTokens int           `json:"prompt_tokens,omitempty"`
 	GenTokens    int           `json:"gen_tokens,omitempty"`
 	GenDuration  time.Duration `json:"gen_duration,omitempty"`
+
+	// PromptTokens counts the whole prompt. CachedTokens of them were still
+	// in the cache of the model; PrefillTokens were computed, which took
+	// PromptDuration. Zero when the response does not report the time.
+	CachedTokens   int           `json:"cached_tokens,omitempty"`
+	PrefillTokens  int           `json:"prefill_tokens,omitempty"`
+	PromptDuration time.Duration `json:"prompt_duration,omitempty"`
+
+	// DraftTokens were proposed by the draft model or MTP head,
+	// DraftAccepted of them were right.
+	DraftTokens   int `json:"draft_tokens,omitempty"`
+	DraftAccepted int `json:"draft_accepted,omitempty"`
 }
 
 // LogEntry is one server log record at level INFO or above.
@@ -125,6 +172,9 @@ func (a *Activity) Begin(r Request) uint64 {
 	if r.Start.IsZero() {
 		r.Start = time.Now()
 	}
+	if r.Details != nil {
+		r.Details.UserAgent = clip(r.Details.UserAgent)
+	}
 	a.inFlight[r.ID] = &r
 	return r.ID
 }
@@ -151,9 +201,17 @@ func (a *Activity) End(id uint64, status, bytes int, t Tokens) {
 	r.Bytes = max(bytes, 0)
 	r.Duration = time.Since(r.Start)
 	r.Tokens = t
+	if r.runs > 0 {
+		r.Tokens = r.measured.Tokens
+		// the runner does not know that its text was parsed as a tool call
+		if r.Reason != ReasonToolCalls && r.measured.Reason != "" {
+			r.Reason = r.measured.Reason
+		}
+	}
 	if r.Waiting {
 		r.Waiting = false
 		r.Queued += time.Since(r.waitAt)
+		r.Loading += a.loadingLocked(r.Model, r.waitAt)
 	}
 	a.total++
 	if status >= 500 {
@@ -168,6 +226,9 @@ func (a *Activity) End(id uint64, status, bytes int, t Tokens) {
 	}
 	// appended when finished, so the list is ordered by end time
 	a.done = append(a.done, *r)
+	if i := len(a.done) - keepRequests - 1; i >= 0 {
+		a.done[i].Details = nil
+	}
 	a.done = trimOld(a.done, keepDone, Request.End)
 }
 

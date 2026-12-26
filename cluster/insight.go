@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -38,7 +39,34 @@ func (a *Activity) Wait(id uint64, waiting bool) {
 		r.waitAt = time.Now()
 	} else {
 		r.Queued += time.Since(r.waitAt)
+		r.Loading += a.loadingLocked(r.Model, r.waitAt)
 	}
+}
+
+// loadingLocked is how long the model was loading since the time from.
+func (a *Activity) loadingLocked(model string, from time.Time) time.Duration {
+	name := func(s string) string { return strings.ToLower(strings.TrimSuffix(s, ":latest")) }
+	now := time.Now()
+	var sum time.Duration
+	for i := len(a.loads) - 1; i >= 0; i-- {
+		l := a.loads[i]
+		if name(l.Model) != name(model) {
+			continue
+		}
+		end := now
+		if !l.Running {
+			end = l.Start.Add(l.Duration)
+		}
+		if !end.After(from) {
+			break
+		}
+		start := l.Start
+		if start.Before(from) {
+			start = from
+		}
+		sum += end.Sub(start)
+	}
+	return sum
 }
 
 // waitingLocked counts the requests waiting for their model. a.mu must be held.
@@ -57,6 +85,83 @@ func (a *Activity) Waiting() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.waitingLocked()
+}
+
+// ReasonToolCalls is the Reason of a request answered with a tool call.
+const ReasonToolCalls = "tool_calls"
+
+// Run is one run of a model for a request, as its runner reports it.
+type Run struct {
+	Tokens
+	Reason  string
+	Place   string
+	Context int
+}
+
+// Describe adds what the client asked for to a request in flight.
+func (a *Activity) Describe(id uint64, d RequestDetails) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.inFlight[id]
+	if !ok {
+		return
+	}
+	if r.Details != nil {
+		d.UserAgent, d.BodyBytes = r.Details.UserAgent, r.Details.BodyBytes
+	}
+	d.Known = true
+	// a new value: snapshots share the old one
+	r.Details = &d
+}
+
+// SetResult records how the response ended and, when the response shows it,
+// the time to its first token. What the runner measured goes before it.
+func (a *Activity) SetResult(id uint64, reason string, firstToken time.Duration) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.inFlight[id]
+	if !ok {
+		return
+	}
+	r.Reason = clip(reason)
+	if r.runs == 0 {
+		r.FirstToken = firstToken
+	}
+}
+
+// AddRun adds the token counts and times the runner measured for a request.
+// They are used instead of the ones read from the response: the
+// OpenAI-compatible and Anthropic endpoints leave the times out, and a stream
+// without usage has no counts either. A request that runs the model more than
+// once sums up the work; its prompt is the longest one, so that it can be
+// compared with the context.
+func (a *Activity) AddRun(id uint64, t Run) {
+	if id == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.inFlight[id]
+	if !ok {
+		return
+	}
+	if r.runs == 0 {
+		// the run has just ended, its generation began with the first token
+		r.FirstToken = max(time.Since(r.Start)-t.GenDuration, 0)
+	}
+	r.runs++
+	r.Place, r.Context = t.Place, t.Context
+	m := &r.measured
+	m.Reason = t.Reason
+	m.DraftTokens += t.DraftTokens
+	m.DraftAccepted += t.DraftAccepted
+	if t.PromptTokens >= m.PromptTokens {
+		m.PromptTokens, m.CachedTokens = t.PromptTokens, t.CachedTokens
+	}
+	m.PrefillTokens += t.PrefillTokens
+	m.PromptDuration += t.PromptDuration
+	m.GenTokens += t.GenTokens
+	m.GenDuration += t.GenDuration
 }
 
 // --- model loads ----------------------------------------------------------

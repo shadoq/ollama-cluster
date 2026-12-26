@@ -1904,6 +1904,9 @@ type llamaServerTimings struct {
 	PromptMS  float64 `json:"prompt_ms"`
 	PredictN  int     `json:"predicted_n"`
 	PredictMS float64 `json:"predicted_ms"`
+
+	DraftN         int `json:"draft_n"`
+	DraftNAccepted int `json:"draft_n_accepted"`
 }
 
 func (t llamaServerTimings) promptEvalCount() int {
@@ -2151,6 +2154,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 					EvalDuration:          time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond)),
 				}
 				hasFinalResp = true
+				s.recordRun(ctx, lsResp.Timings, doneReason)
 			}
 		}
 
@@ -2508,6 +2512,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				resp.Message.ToolCalls = toolCalls
 				finalResp = resp
 				hasFinalResp = true
+				s.recordRun(ctx, lsResp.Timings, doneReason)
 				break
 			}
 
