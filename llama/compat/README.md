@@ -27,31 +27,27 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/mtmd-model.cpp`
   (the file upstream refactored and renamed from `tools/mtmd/clip.cpp`, first
   seen at b12257, upstream #31865).
-- `002-cuda-tq2_0.patch` - CUDA kernels for TQ2_0 (ternary BitNet weights) in
-  `ggml/src/ggml-cuda`, which upstream llama.cpp does not have yet: dequantize,
-  MMVQ for generation and MMQ for prompt batches (TQ2_0 is unpacked into the
-  q8_0 tile layout, tile configs follow IQ2_XXS). Without it ternary matrix
-  products fall back to the CPU. Drop it once upstream merges TQ2_0 CUDA
-  support. It targets llama.cpp b11901 and applies unchanged on b12257. Upstream drift so far was confined to
-  the MMQ code: b11351 -> b11669 added the `prec_src1` and `GGML_PREC_Q8`
-  template arguments in the `mmq.cu` and `mmq.cuh` type switches, and
-  b11669 -> b11901 added the `x_gate` argument to the tile loaders in
-  `mmq-load-tiles.cuh` and the `has_fusion` flag to `write_back_mma`. After a
-  version bump, check it with `git apply --check`.
+- `002-vulkan-rdna2-flash-attn.patch` - turns off the scalar flash attention
+  tuning from upstream #34153 at head size 64 on RDNA2 cards with AMD's Windows
+  driver, where it more than halves prompt speed. Remove it once upstream fixes
+  this.
+- `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
+  logs with `draft_` so Ollama can track which pool grows after model load.
+  Remove it once upstream identifies the context in these messages.
 - `003-qwen35-subnorm.patch` - optional SubLN norms (`attn_sub_norm` before
   the attention output projection, `ffn_sub_norm` before the FFN down
   projection) in the `qwen35` graph, for ternary BitNet conversions of dense
   Qwen3.5 exported by ternary-lab. Both tensors are optional, so regular
-  Qwen3.5 GGUFs load and compute unchanged. Rebased on b12910, where
-  `build_lora_mm` and `build_ffn` look up the weight scales themselves and no
-  longer take `*_s` arguments; it does not apply on older tags.
+  Qwen3.5 GGUFs load and compute unchanged. Rebased on b13665, where
+  the attention output is reshaped and cut to the output rows before the
+  projection; it does not apply on older tags.
 - `004-hadamard-qwen4exp.patch` - Hadamard-folded weights (`prism.hadamard.*`)
-  for ternary models exported by ternary-lab in a rotated basis. It adds
-  `qwen4exp` to the architectures allowed to fold weights. Its matmuls go
-  through `build_lora_mm`, `build_moe_ffn` and `build_ffn` like `qwen35`. The
-  QSA indexer projections (`indexer.q_proj`, `indexer.k_proj`) also read `cur`
-  through `build_lora_mm`, so they are foldable kinds too. The hyper-connection,
-  PLE and nextn projections are not, so `is_foldable_weight` refuses them. It also adds the optional key
+  for ternary models exported by ternary-lab in a rotated basis. llama.cpp
+  allows folded `qwen4exp` weights itself since b13665 or earlier, but not the
+  QSA indexer projections (`indexer.q_proj`, `indexer.k_proj`). They read `cur`
+  through `build_lora_mm`, so the patch adds them to the foldable kinds. The
+  hyper-connection, PLE and nextn projections are not foldable, so
+  `is_foldable_weight` refuses them. It also adds the optional key
   `prism.hadamard.weight_block_sizes`: an int32 array, one block per entry of
   `weight_names`. Each block must be a power of two of at least 2, and at load
   time it must divide the weight's `ne[0]`. This lets experts with narrow
@@ -61,17 +57,16 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   `llama_verify_hadamard_graph` still refuses a folded weight that reaches a
   matmul without its transform. `prism.hadamard.gdn_v_grouped` works for
   `qwen4exp` unchanged: its converter inherits the `qwen35` value-head reorder,
-  and the model reads `ssm_dt_rank`/`ssm_n_group` the same way. Applies on
-  b12910, which also lists LFM3 and the `shortconv` projections. Drop the architecture case once upstream lists
-  `qwen4exp`, and the block-size key once upstream supports more than one
-  block size.
+  and the model reads `ssm_dt_rank`/`ssm_n_group` the same way. Rebased on
+  b13665. Drop the indexer kinds once upstream lists them, and the block-size
+  key once upstream supports more than one block size.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
   this directory by numeric filename order.
 
 The compatibility source files stay in this directory and are linked into the
-fetched llama.cpp targets. The patch file only adds call sites.
+fetched llama.cpp targets. `001-llama-cpp-hooks.patch` only adds call sites.
 
 ## Load-Time Hooks
 
@@ -151,7 +146,7 @@ dispatching them from `translate_metadata` / `translate_clip_metadata`. For
 monolithic vision models, also update the `compatClipArches` allowlist in
 `llm/llama_server.go` so Ollama passes the main GGUF as `--mmproj`.
 
-## Regenerating the Patch File
+## Regenerating the Patch Files
 
 After a llama.cpp bump moves the insertion points, re-apply the edits to a
 fresh checkout and run:
@@ -162,6 +157,12 @@ git diff -- \
     src/llama-model-loader.cpp \
     tools/mtmd/mtmd-model.cpp \
     > /path/to/ollama/llama/compat/001-llama-cpp-hooks.patch
+git diff -- \
+    ggml/src/ggml-vulkan/ggml-vulkan.cpp \
+    > /path/to/ollama/llama/compat/002-vulkan-rdna2-flash-attn.patch
+git diff -- \
+    src/llama-context.cpp \
+    > /path/to/ollama/llama/compat/003-draft-compute-logs.patch
 ```
 
 ## Implementation Notes

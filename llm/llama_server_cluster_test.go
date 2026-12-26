@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"io"
 	"slices"
 	"testing"
 
@@ -37,5 +38,36 @@ func TestAppendClusterFitArgs(t *testing.T) {
 	launch.gpus = []ml.DeviceInfo{local}
 	if got = appendClusterFitArgs(nil, launch); !slices.Equal(got, []string{"--fit-target", "1024"}) {
 		t.Fatalf("small margin: %v", got)
+	}
+}
+
+// llama-server numbers only the GPUs of this machine: a worker listed before
+// a GPU must not shift the name its buffers are logged under.
+func TestDeviceMemoryWithWorker(t *testing.T) {
+	const mib = 1 << 20
+	remote := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", TotalMemory: 1000 * mib}
+	local := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "GPU-1", Library: "CUDA"}, Name: "CUDA1", TotalMemory: 1000 * mib}
+
+	for _, gpus := range [][]ml.DeviceInfo{{remote, local}, {local, remote}} {
+		r := &llamaServerRunner{gpus: gpus, status: NewStatusWriter(io.Discard)}
+		w := r.newLoadWriter()
+		for _, line := range []string{
+			"load_tensors: RPC0[10.100.48.2:50052] model buffer size = 300.00 MiB\n",
+			"load_tensors: CUDA0 model buffer size = 200.00 MiB\n",
+		} {
+			if _, err := w.Write([]byte(line)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for id, want := range map[ml.DeviceID]uint64{remote.DeviceID: 300, local.DeviceID: 200} {
+			if got := r.VRAMByGPU(id); got != want*mib {
+				t.Errorf("%s first: VRAM on %s = %d MiB, want %d", gpus[0].Name, id.ID, got/mib, want)
+			}
+		}
+		for _, info := range r.GetDeviceInfos(t.Context()) {
+			if want := uint64(1000*mib) - r.VRAMByGPU(info.DeviceID); info.FreeMemory != want {
+				t.Errorf("%s free = %d MiB, want %d", info.Name, info.FreeMemory/mib, want/mib)
+			}
+		}
 	}
 }

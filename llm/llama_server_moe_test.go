@@ -62,7 +62,8 @@ func TestIsMoEExpertTensor(t *testing.T) {
 }
 
 // qwen4 (Qwen4 35B A3B) with --cpu-moe --moe-cache-mib 11000, an MTP draft
-// context and the vision projector, as llama-server b12973 logged it. Every
+// context and the vision projector, as llama-server b12973 logged it, with the
+// draft_ prefix of llama/compat/003-draft-compute-logs.patch added. Every
 // context logs KV buffers of its own, two per context on one GPU; compute
 // buffers are reserved again with the same sizes after warm-up.
 var qwen4ExpertsInRAMLog = []string{
@@ -82,12 +83,13 @@ var qwen4ExpertsInRAMLog = []string{
 	"llama_context:  CUDA_Host  output buffer size =     0.95 MiB",
 	"llama_kv_cache:      CUDA0 KV buffer size =    64.00 MiB",
 	"llama_kv_cache:      CUDA0 KV buffer size =    16.00 MiB",
-	"sched_reserve:      CUDA0 compute buffer size =   278.01 MiB",
-	"sched_reserve:  CUDA_Host compute buffer size =    28.56 MiB",
+	"draft_sched_reserve:      CUDA0 compute buffer size =   278.01 MiB",
+	"draft_sched_reserve:  CUDA_Host compute buffer size =    28.56 MiB",
 	"mtmd_context:        CPU compute buffer size =   248.10 MiB",
 	"h_nextn_dev_alloc:      CUDA0 h_nextn buffer size =    16.03 MiB",
-	"sched_reserve:      CUDA0 compute buffer size =   278.01 MiB",
-	"sched_reserve:  CUDA_Host compute buffer size =    28.56 MiB",
+	"srv          main: model loaded",
+	"draft_sched_reserve:      CUDA0 compute buffer size =   278.01 MiB",
+	"draft_sched_reserve:  CUDA_Host compute buffer size =    28.56 MiB",
 	"sched_reserve:      CUDA0 compute buffer size =   471.27 MiB",
 	"sched_reserve:  CUDA_Host compute buffer size =    28.60 MiB",
 }
@@ -144,7 +146,7 @@ func TestMemoryPartsDraftModel(t *testing.T) {
 		"load_tensors:        CUDA0 model buffer size =  4000.00 MiB",
 		"llama_context: constructing llama_context",
 		"llama_kv_cache:      CUDA0 KV buffer size =  1000.00 MiB",
-		"srv    load_model: loading draft model 'd.gguf'",
+		"common_speculative_init_result: loading draft model 'd.gguf'",
 		"load_tensors:        CUDA0 model buffer size =   500.00 MiB",
 		"llama_context: constructing llama_context",
 		"llama_kv_cache:      CUDA0 KV buffer size =   100.00 MiB",
